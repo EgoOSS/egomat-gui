@@ -1,7 +1,7 @@
 # egomat-gui
 
 A small Go/Fyne window and system-tray companion for the
-[egomat](https://github.com/alptekinege/egomat) image converter.
+[egomat](https://github.com/EgoOSS/egomat) image converter.
 
 The GUI delegates every image operation to the installed `egomat` command.
 Install the CLI first, or place its executable next to `egomat-gui`.

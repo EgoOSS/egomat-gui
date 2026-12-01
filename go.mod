@@ -1,4 +1,4 @@
-module github.com/alptekinege/egomat-gui
+module github.com/egooss/egomat-gui
 
 go 1.23.0
 
