@@ -1,0 +1,417 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+)
+
+type job struct {
+	action   string // convert | optimize | resize
+	files    []string
+	format   string
+	quality  int
+	level    string
+	geometry string
+	outDir   string
+	suffix   string
+	backup   bool
+}
+
+var (
+	geometryRe   = regexp.MustCompile(`^([0-9]+%?([xX]([0-9]+%?)?)?|[xX][0-9]+%?)[!<>^]*$`)
+	nonzeroDigit = regexp.MustCompile(`[1-9]`)
+)
+
+// validSuffix mirrors the CLI's suffix_is_safe: a suffix becomes part of
+// the output file name, so it must not carry a path separator or any control
+// character. The C1 range (U+0080-U+009F) counts too: the CLI strips those
+// before display because terminals treat them as escape bytes.
+func validSuffix(s string) bool {
+	if strings.ContainsRune(s, '/') {
+		return false
+	}
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
+			return false
+		}
+	}
+	return true
+}
+
+// validFormat and validLevel keep the values the window offers the same
+// ones the CLI accepts; anything else is refused before a job is started.
+var validFormats = map[string]bool{
+	"png": true, "jpg": true, "webp": true, "avif": true, "gif": true,
+	"bmp": true, "tiff": true, "ico": true, "pdf": true,
+}
+
+var validLevels = map[string]bool{
+	"light": true, "balanced": true, "aggressive": true,
+}
+
+func isLosslessFormat(format string) bool {
+	switch strings.ToLower(format) {
+	case "png", "gif", "bmp", "tiff", "tif", "ico":
+		return true
+	default:
+		return false
+	}
+}
+
+// validGeometry mirrors the CLI's check_geometry: valid ImageMagick
+// resize syntax, non-zero dimension digits, bounded in length, and bounded
+// in magnitude so nonsense never reaches the backends. The caps match the
+// CLI (100000 px per side, 10000% upscale); strings are length-checked
+// before parsing so an absurd digit run cannot overflow the conversion.
+func validGeometry(g string) bool {
+	if len(g) == 0 || len(g) > 32 {
+		return false
+	}
+	if !geometryRe.MatchString(g) {
+		return false
+	}
+	cap := 100000
+	if strings.ContainsRune(g, '%') {
+		cap = 10000
+	}
+	bounded := func(n string) bool {
+		stripped := strings.TrimLeft(n, "0")
+		if stripped == "" {
+			return false // zero is rejected by the digit checks below
+		}
+		if len(stripped) > 6 {
+			return false
+		}
+		v, err := strconv.Atoi(stripped)
+		return err == nil && v <= cap
+	}
+	core := strings.TrimRight(g, "!<>^")
+	core = strings.ReplaceAll(core, "%", "")
+	if w, h, hasX := strings.Cut(strings.ToLower(core), "x"); hasX {
+		if w != "" && !nonzeroDigit.MatchString(w) {
+			return false
+		}
+		if h != "" && !nonzeroDigit.MatchString(h) {
+			return false
+		}
+		if w == "" && h == "" {
+			return false
+		}
+		if w != "" && !bounded(w) {
+			return false
+		}
+		if h != "" && !bounded(h) {
+			return false
+		}
+		return true
+	}
+	if !nonzeroDigit.MatchString(core) {
+		return false
+	}
+	return bounded(core)
+}
+
+func defaultQuality(format string) float64 {
+	// Match the defaults documented for the CLI backends.
+	switch strings.ToLower(format) {
+	case "jpg", "jpeg":
+		return 88
+	case "avif":
+		return 60
+	case "pdf":
+		return 90
+	default:
+		return 82
+	}
+}
+
+func itoa(i int) string { return strconv.Itoa(i) }
+
+func isExecutableFile(path string) bool {
+	st, err := os.Stat(path)
+	if err != nil {
+		return false
+	}
+	return st.Mode().IsRegular() && st.Mode()&0o111 != 0
+}
+
+func findEgomat() (string, error) {
+	if exe, err := os.Executable(); err == nil {
+		dir := filepath.Dir(exe)
+		for _, name := range []string{"egomat", "egomat.exe"} {
+			cand := filepath.Join(dir, name)
+			if isExecutableFile(cand) {
+				return cand, nil
+			}
+		}
+	}
+	if p, err := exec.LookPath("egomat"); err == nil {
+		return p, nil
+	}
+	if home, err := os.UserHomeDir(); err == nil {
+		cand := filepath.Join(home, ".local", "bin", "egomat")
+		if isExecutableFile(cand) {
+			return cand, nil
+		}
+	}
+	return "", errors.New("egomat is not on PATH; install the Egomat CLI or place egomat next to egomat-gui")
+}
+
+func imagesIn(dir string) []string {
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		return nil
+	}
+	out := []string{}
+	for _, e := range ents {
+		name := e.Name()
+		if strings.HasPrefix(name, ".") || e.IsDir() {
+			continue
+		}
+		p := filepath.Join(dir, name)
+		st, err := os.Stat(p)
+		if err != nil || !st.Mode().IsRegular() {
+			continue
+		}
+		if imageExts[strings.ToLower(filepath.Ext(p))] {
+			out = append(out, p)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+// validate reports the first problem with the job settings, or an empty
+// string when they are acceptable.
+func (j *job) validate() string {
+	if len(j.files) == 0 {
+		return "add at least one image first"
+	}
+	for _, f := range j.files {
+		if f == "" || strings.IndexByte(f, 0) >= 0 {
+			return "input file path is invalid"
+		}
+	}
+	if strings.IndexByte(j.outDir, 0) >= 0 {
+		return "output folder path is invalid"
+	}
+	switch j.action {
+	case "convert":
+		if !validFormats[strings.ToLower(j.format)] {
+			return "choose a supported target format"
+		}
+		if j.quality < 0 || j.quality > 100 {
+			return "quality must be between 1 and 100"
+		}
+	case "optimize":
+		if j.level != "" && !validLevels[strings.ToLower(j.level)] {
+			return "choose light, balanced, or aggressive"
+		}
+	case "resize":
+		if j.geometry == "" {
+			return "enter a size first, for example 1920 or 1920x1080"
+		}
+		if !validGeometry(j.geometry) {
+			return "size may only contain digits, x, !, <, >, ^ and %"
+		}
+	default:
+		return "choose an action first"
+	}
+	if !validSuffix(j.suffix) {
+		return "the suffix must not contain '/' or control characters"
+	}
+	return ""
+}
+
+func (j *job) args() []string {
+	switch j.action {
+	case "convert":
+		args := []string{"convert", "-f", j.format}
+		if j.quality > 0 {
+			args = append(args, "-q", itoa(j.quality))
+		}
+		if j.outDir != "" {
+			args = append(args, "-o", j.outDir)
+		}
+		if j.suffix != "" {
+			args = append(args, "-s", j.suffix)
+		}
+		args = append(args, "--")
+		return append(args, j.files...)
+	case "optimize":
+		args := []string{"optimize"}
+		if j.level != "" {
+			args = append(args, "-l", j.level)
+		}
+		if j.backup {
+			args = append(args, "--backup")
+		}
+		if j.outDir != "" {
+			args = append(args, "-o", j.outDir)
+		}
+		if j.suffix != "" {
+			args = append(args, "-s", j.suffix)
+		}
+		args = append(args, "--")
+		return append(args, j.files...)
+	case "resize":
+		// Pass options before "--" so leading-dash file names stay positional inputs.
+		args := []string{"resize", j.geometry}
+		if j.outDir != "" {
+			args = append(args, "-o", j.outDir)
+		}
+		if j.suffix != "" {
+			args = append(args, "-s", j.suffix)
+		}
+		args = append(args, "--")
+		return append(args, j.files...)
+	default:
+		return nil
+	}
+}
+
+const maxOutputLine = 1024 * 1024
+
+type lineWriter struct {
+	emit     func(string)
+	line     []byte
+	dropping bool
+}
+
+func (w *lineWriter) Write(p []byte) (int, error) {
+	written := len(p)
+	for len(p) > 0 {
+		end := bytes.IndexByte(p, '\n')
+		if end < 0 {
+			w.append(p)
+			break
+		}
+		w.append(p[:end])
+		w.flushLine()
+		p = p[end+1:]
+	}
+	return written, nil
+}
+
+func (w *lineWriter) append(p []byte) {
+	if w.dropping {
+		return
+	}
+	if len(w.line)+len(p) > maxOutputLine {
+		w.line = nil
+		w.dropping = true
+		return
+	}
+	w.line = append(w.line, p...)
+}
+
+func (w *lineWriter) flushLine() {
+	if w.dropping {
+		w.emit("egomat-gui: output truncated (line exceeds 1 MiB)")
+	} else {
+		w.emit(string(bytes.TrimSuffix(w.line, []byte{'\r'})))
+	}
+	w.line = w.line[:0]
+	w.dropping = false
+}
+
+func (w *lineWriter) flush() {
+	if w.dropping || len(w.line) > 0 {
+		w.flushLine()
+	}
+}
+
+func runJob(ctx context.Context, bin string, j *job, emit func(string)) error {
+	if j == nil {
+		return errors.New("missing job")
+	}
+	if problem := j.validate(); problem != "" {
+		return errors.New(problem)
+	}
+	args := j.args()
+	if len(args) == 0 {
+		return errors.New("unknown action")
+	}
+	cmd := exec.CommandContext(ctx, bin, args...)
+	// EGOMAT_UI=none: the window owns all user interaction, so the child
+	// must never open its own (dialog) prompts or summary popups.
+	// EGOMAT_PROGRESS=off: keep ANSI progress redraws out of the GUI log
+	// even if the caller exported EGOMAT_PROGRESS=on.
+	cmd.Env = append(os.Environ(), "NO_COLOR=1", "EGOMAT_UI=none", "EGOMAT_PROGRESS=off")
+	// Put egomat and its image backends in their own process group so
+	// cancellation sends SIGTERM to the entire group, letting egomat's trap
+	// remove temporary files and stopping orphaned encoders.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	waitDone := make(chan struct{})
+	var cancelOnce sync.Once
+	var cancelErr error
+	cmd.Cancel = func() error {
+		cancelOnce.Do(func() {
+			if cmd.Process == nil {
+				return
+			}
+			pgid := cmd.Process.Pid
+			cancelErr = syscall.Kill(-pgid, syscall.SIGTERM)
+			if errors.Is(cancelErr, syscall.ESRCH) {
+				cancelErr = nil
+			}
+			if cancelErr == nil {
+				go func() {
+					timer := time.NewTimer(2 * time.Second)
+					defer timer.Stop()
+					select {
+					case <-timer.C:
+						if err := syscall.Kill(-pgid, 0); err == nil || errors.Is(err, syscall.EPERM) {
+							_ = syscall.Kill(-pgid, syscall.SIGKILL)
+						}
+					case <-waitDone:
+					}
+				}()
+			}
+		})
+		return cancelErr
+	}
+	cmd.WaitDelay = 3 * time.Second
+
+	var emitMu sync.Mutex
+	safeEmit := func(line string) {
+		if emit == nil {
+			return
+		}
+		emitMu.Lock()
+		defer emitMu.Unlock()
+		emit(line)
+	}
+	stdout := &lineWriter{emit: safeEmit}
+	stderr := &lineWriter{emit: safeEmit}
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
+
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("starting egomat: %w", err)
+	}
+
+	err := cmd.Wait()
+	close(waitDone)
+	stdout.flush()
+	stderr.flush()
+	if errors.Is(ctx.Err(), context.Canceled) {
+		return context.Canceled
+	}
+	if err != nil {
+		return fmt.Errorf("egomat %s: %w", j.action, err)
+	}
+	return nil
+}
