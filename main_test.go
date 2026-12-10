@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 )
 
@@ -218,5 +219,74 @@ func TestConflictLabelsMatchCLIChoices(t *testing.T) {
 		if !validConflicts[value] {
 			t.Errorf("label %q maps to %q, which the CLI would refuse", label, value)
 		}
+	}
+}
+
+// A job that just ended dismisses whatever prompt is blocked and clears the
+// recorded state under one lock, so the dialog of a job starting right
+// after it can never receive that stale answer, and a full channel or no
+// dialog at all can never stall the path whose job must finish.
+func TestAnswerConflictReleasesBlockedPrompt(t *testing.T) {
+	t.Parallel()
+	g := &gui{}
+	ch := make(chan string, 1)
+	g.conflictAnswer = ch
+
+	g.answerConflict("skip")
+	select {
+	case v := <-ch:
+		if v != "skip" {
+			t.Errorf("delivered %q, want skip", v)
+		}
+	default:
+		t.Fatal("answerConflict did not release the blocked prompt")
+	}
+	if g.conflictDialog != nil || g.conflictAnswer != nil {
+		t.Errorf("dismissal left state behind: dialog=%v answer=%v", g.conflictDialog, g.conflictAnswer)
+	}
+
+	// Nothing open: a late dismissal must be a no-op that never blocks.
+	done := make(chan struct{})
+	go func() {
+		g.answerConflict("overwrite")
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("answerConflict blocked with no dialog open")
+	}
+
+	// A second dismissal already delivered into a full buffer must not block.
+	ch2 := make(chan string, 1)
+	ch2 <- "rename"
+	g.conflictAnswer = ch2
+	done = make(chan struct{})
+	go func() {
+		g.hideConflictDialog("skip")
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("hideConflictDialog blocked on a full answer channel")
+	}
+	if v := <-ch2; v != "rename" {
+		t.Errorf("full channel held %q, want the original rename", v)
+	}
+}
+
+func TestHideConflictDialogDeliversOnce(t *testing.T) {
+	t.Parallel()
+	g := &gui{}
+	ch := make(chan string, 1)
+	g.conflictAnswer = ch
+
+	g.hideConflictDialog("rename")
+	if v := <-ch; v != "rename" {
+		t.Errorf("delivered %q, want rename", v)
+	}
+	if g.conflictAnswer != nil {
+		t.Error("hideConflictDialog left its channel installed")
 	}
 }

@@ -8,7 +8,7 @@ Install the CLI first, or place its executable next to `egomat-gui`.
 
 ## Build
 
-Requires Go 1.23 or newer.
+Requires Go 1.25 or newer (the module floor; Fyne 2.6 itself asks for less).
 
 ```sh
 mkdir -p build
@@ -34,6 +34,12 @@ skip this file, or skip every remaining conflict. The CLI never opens a
 UI of its own: the window hands it a terminal-like stdin so its prompt
 appears in the job's stderr, detects it, and answers it from the dialog.
 
+egomat prints the conflicting name through its own `sanitize_display`, so a
+name holding a tab or a figure space arrives shorter than the name on disk.
+The window matches the prompt by its fixed tail rather than by the whole
+line, because a prompt it failed to recognize would leave the CLI waiting
+on its answer until the job is cancelled.
+
 ### Plan (dry run)
 
 The **Plan first (dry run)** toggle sits on its own row beneath the file
@@ -41,6 +47,19 @@ list, always visible. When it is checked, egomat runs with `--dry-run`:
 it prints each planned input, output, operation, and conflict decision
 in the log view and writes nothing. The status bar says so while the
 plan runs and again when it finishes.
+
+A plan never asks: egomat prints "ask at run time" instead of prompting
+under `--dry-run`, so a plan passes `--on-conflict skip` and shows which
+files it would ask about. Running the same job with the toggle off asks
+through the window's dialog as usual.
+
+### Folders
+
+The window does not expand a folder itself. A dropped or chosen folder
+travels to egomat after `--` together with `--recursive`, so the CLI walks
+it with its own rules: hidden entries are skipped, directory symlinks are
+not followed, and files that are not images are counted as skipped inputs
+rather than failures.
 
 ### Stop on first error
 
@@ -54,7 +73,8 @@ with the other options.
 
 The window delegates image work to `egomat` and adds only interaction. It
 never runs a shell, always puts inputs after `--`, and starts every job in
-its own process group. Cancelling, quitting, closing the window without a
+its own process group; a folder input only ever adds egomat's own
+`--recursive` switch. Cancelling, quitting, closing the window without a
 tray, or the app being stopped by a signal or session logout signals that
 group (SIGTERM, then SIGKILL after 2 s) and waits briefly for the CLI's own
 traps to remove temporary files, so quitting does not orphan an encoder.

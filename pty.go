@@ -20,21 +20,19 @@ func openPTY() (master, slave *os.File, err error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	defer func() {
-		if err != nil {
-			m.Close()
-		}
-	}()
 	fd := int(m.Fd())
 	if err = unix.IoctlSetPointerInt(fd, unix.TIOCSPTLCK, 0); err != nil {
+		m.Close()
 		return nil, nil, fmt.Errorf("unlock pty slave: %w", err)
 	}
 	n, err := unix.IoctlGetUint32(fd, unix.TIOCGPTN)
 	if err != nil {
+		m.Close()
 		return nil, nil, fmt.Errorf("pty slave number: %w", err)
 	}
 	s, err := os.OpenFile(fmt.Sprintf("/dev/pts/%d", n), os.O_RDWR|unix.O_NOCTTY|unix.O_CLOEXEC, 0)
 	if err != nil {
+		m.Close()
 		return nil, nil, err
 	}
 	return m, s, nil

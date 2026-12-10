@@ -276,12 +276,43 @@ func (j *job) failFastArgs(args []string) []string {
 	return args
 }
 
-// conflictArgs appends --on-conflict once the policy differs from the
+// conflictArgs appends --on-conflict once the behavior differs from the
 // CLI's rename default. Like every option it travels before the --
 // separator so leading-dash file names stay positional inputs.
+//
+// A plan passes skip for ask: egomat never prompts under --dry-run (it
+// prints "ask at run time" instead), so a planned job needs no pty, and
+// the job that is actually run afterwards still asks through the window.
 func (j *job) conflictArgs(args []string) []string {
-	if j.onConflict != "" && j.onConflict != "rename" {
-		return append(args, "--on-conflict", j.onConflict)
+	policy := j.onConflict
+	if j.dryRun && policy == "ask" {
+		policy = "skip"
+	}
+	if policy != "" && policy != "rename" {
+		return append(args, "--on-conflict", policy)
+	}
+	return args
+}
+
+// recursiveFlag is egomat's own switch for walking directory inputs with
+// the CLI's rules: hidden entries pruned, directory symlinks not followed,
+// and non-image files counted as skipped inputs rather than failures. The
+// window does not expand or filter directories itself, so a folder works
+// the same whether it was dropped, chosen, or named at startup.
+const recursiveFlag = "--recursive"
+
+// withFiles appends -- and the input paths, then recursiveFlag when the
+// batch holds a directory. Inputs always travel after --, so a leading
+// dash stays part of the name; -- is emitted even for an empty list, which
+// leaves the CLI with nothing to read. The flag is a fixed word and can
+// never be mistaken for a file name.
+func (j *job) withFiles(args []string) []string {
+	args = append(args, "--")
+	args = append(args, j.files...)
+	for _, f := range j.files {
+		if st, err := os.Stat(f); err == nil && st.IsDir() {
+			return append(args, recursiveFlag)
+		}
 	}
 	return args
 }
@@ -299,10 +330,7 @@ func (j *job) args() []string {
 		if j.suffix != "" {
 			args = append(args, "-s", j.suffix)
 		}
-		args = j.conflictArgs(args)
-		args = j.failFastArgs(args)
-		args = append(args, "--")
-		return append(args, j.files...)
+		return j.withFiles(j.failFastArgs(j.conflictArgs(args)))
 	case "optimize":
 		args := j.dryRunArgs("optimize")
 		if j.level != "" {
@@ -317,10 +345,7 @@ func (j *job) args() []string {
 		if j.suffix != "" {
 			args = append(args, "-s", j.suffix)
 		}
-		args = j.conflictArgs(args)
-		args = j.failFastArgs(args)
-		args = append(args, "--")
-		return append(args, j.files...)
+		return j.withFiles(j.failFastArgs(j.conflictArgs(args)))
 	case "resize":
 		// Pass options before "--" so leading-dash file names stay positional inputs.
 		args := append(j.dryRunArgs("resize"), j.geometry)
@@ -330,10 +355,7 @@ func (j *job) args() []string {
 		if j.suffix != "" {
 			args = append(args, "-s", j.suffix)
 		}
-		args = j.conflictArgs(args)
-		args = j.failFastArgs(args)
-		args = append(args, "--")
-		return append(args, j.files...)
+		return j.withFiles(j.failFastArgs(j.conflictArgs(args)))
 	default:
 		return nil
 	}
@@ -403,6 +425,13 @@ func (w *lineWriter) flush() {
 // answers it through its own dialog, so the child never opens a UI of its
 // own. The prompt carries no trailing newline, so it can only be seen as
 // the writer's pending partial line.
+//
+// The CLI prints the base name through its sanitize_display, so the shown
+// name is not always the one on disk: "u<U+202F>x.webp" arrives as
+// "ux.webp" and "a<tab>b.webp" as "ab.webp". Matching therefore only trims
+// the prefix and the fixed tail. A prefix the window does not expect is
+// still a prompt when the tail matches: leaving it unanswered would hang
+// the child on its read until the user cancels, so guessing costs nothing.
 const (
 	conflictPromptPrefix = "egomat: "
 	conflictPromptTail   = " exists. [r]ename (default), [o]verwrite, [s]kip: "
@@ -412,15 +441,21 @@ const (
 // egomat's interactive conflict prompt, or "" when the pending line is
 // not that prompt.
 func conflictPromptName(pending string) string {
-	rest, ok := strings.CutPrefix(pending, conflictPromptPrefix)
+	rest, ok := strings.CutSuffix(pending, conflictPromptTail)
 	if !ok {
 		return ""
 	}
-	name, ok := strings.CutSuffix(rest, conflictPromptTail)
-	if !ok || name == "" {
-		return ""
+	// Prefer the CLI's own prefix; fall back to whatever narration came
+	// before the name, so a changed log prefix cannot hang a job.
+	if r, hasPrefix := strings.CutPrefix(rest, conflictPromptPrefix); hasPrefix {
+		rest = r
+	} else if i := strings.LastIndex(rest, ": "); i >= 0 {
+		rest = rest[i+2:]
 	}
-	return name
+	if name := strings.TrimSpace(sanitizeDisplay(rest)); name != "" {
+		return name
+	}
+	return ""
 }
 
 // writeConflictAnswer feeds the window's decision to egomat's conflict
@@ -542,8 +577,9 @@ func runJob(ctx context.Context, bin string, j *job, emit func(string), askConfl
 			for {
 				select {
 				case name := <-prompts:
-					// Clear busy before answering so a prompt the child
-					// raises right after this answer is not dropped.
+					// Dequeue before answering: the slot is free again for
+					// the next prompt the moment this one is taken, while a
+					// write that blocks can never hold up the queue.
 					conflictMu.Lock()
 					conflictBusy = false
 					conflictMu.Unlock()

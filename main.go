@@ -705,15 +705,16 @@ func (g *gui) startJob(j *job) {
 }
 
 func (g *gui) repeatLast() {
-	if g.lastJob == nil || g.shutdown.Load() {
+	// Reaching this from the tray while a job runs must not start a second
+	// child in the first job's process group; startJob checks again, for
+	// the window's own buttons.
+	if g.lastJob == nil || g.shutdown.Load() || g.isRunning {
 		return
 	}
 	if !g.isVisible {
 		g.showWindow()
 	}
-	if !g.isRunning {
-		g.startJob(g.lastJob)
-	}
+	g.startJob(g.lastJob)
 }
 
 func (g *gui) onCancel() {
@@ -769,6 +770,12 @@ func (g *gui) finishJob(j *job, err error) {
 // (or the job ends and the dialog is dismissed); cancellation and quit
 // stay responsive in the meantime because this goroutine is not the one
 // reading the child's output.
+//
+// Every dialog owns a fresh buffered answer channel that its buttons
+// capture directly, and the open dialog is recorded under conflictMu
+// together with that channel. A choice therefore can only reach the dialog
+// that asked for it, and the job-side dismissal (finishJob, shutdown)
+// always releases exactly one blocked prompt without ever blocking itself.
 func (g *gui) askConflict(name string) string {
 	if g.shutdown.Load() {
 		return "skip"
@@ -793,45 +800,63 @@ func (g *gui) askConflict(name string) string {
 		if !g.isVisible {
 			g.showWindow()
 		}
+		choose := func(v string) {
+			select {
+			case answer <- v:
+			default:
+			}
+			g.hideConflictDialog(v)
+		}
 		prompt := widget.NewLabel(sanitizeDisplay(name) + " already exists. What should egomat do?")
 		prompt.Wrapping = fyne.TextWrapWord
 		d := dialog.NewCustomWithoutButtons("Output file exists", container.NewVBox(
 			prompt,
-			widget.NewButton("Rename to a unique name", func() { g.answerConflict("rename") }),
-			widget.NewButton("Overwrite the existing file", func() { g.answerConflict("overwrite") }),
-			widget.NewButton("Skip this file", func() { g.answerConflict("skip") }),
+			widget.NewButton("Rename to a unique name", func() { choose("rename") }),
+			widget.NewButton("Overwrite the existing file", func() { choose("overwrite") }),
+			widget.NewButton("Skip this file", func() { choose("skip") }),
 			widget.NewButton("Skip every remaining conflict", func() {
 				g.conflictMu.Lock()
 				g.conflictSkipAll = true
 				g.conflictMu.Unlock()
-				g.answerConflict("skip")
+				choose("skip")
 			}),
 		), g.win)
+		g.conflictMu.Lock()
 		g.conflictDialog = d
 		g.conflictAnswer = answer
+		g.conflictMu.Unlock()
 		d.Show()
 	})
 	<-ready
 	return <-answer
 }
 
-// answerConflict records the user's choice from the open dialog. Runs on
-// the main thread; the first choice wins.
+// answerConflict dismisses the open conflict dialog with v on behalf of
+// the job itself (it ended, or the user cancelled), releasing the prompt
+// goroutine that is blocked on it. Runs on the main thread; the delivery
+// cannot block, so it is always safe on the path that must never stall.
 func (g *gui) answerConflict(v string) {
-	if ch := g.conflictAnswer; ch != nil {
+	g.hideConflictDialog(v)
+}
+
+// hideConflictDialog closes the open conflict dialog, delivering v to the
+// prompt goroutine that asked for it. Nothing is recorded any more, so a
+// job starting its next dialog cannot race the dismissal.
+func (g *gui) hideConflictDialog(v string) {
+	g.conflictMu.Lock()
+	d := g.conflictDialog
+	ch := g.conflictAnswer
+	g.conflictDialog = nil
+	g.conflictAnswer = nil
+	g.conflictMu.Unlock()
+	if d != nil {
+		d.Hide()
+	}
+	if ch != nil {
 		select {
 		case ch <- v:
 		default:
 		}
-	}
-	g.hideConflictDialog()
-}
-
-func (g *gui) hideConflictDialog() {
-	if g.conflictDialog != nil {
-		g.conflictDialog.Hide()
-		g.conflictDialog = nil
-		g.conflictAnswer = nil
 	}
 }
 
