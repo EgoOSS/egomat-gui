@@ -30,6 +30,7 @@ type job struct {
 	onConflict string // rename (default) | skip | overwrite | ask
 	backup     bool
 	dryRun     bool // plan only: the CLI prints what it would do and writes nothing
+	failFast   bool // stop the batch after the first failed file (CLI default: attempt every input)
 }
 
 var (
@@ -264,6 +265,17 @@ func (j *job) dryRunArgs(action string) []string {
 	return []string{action}
 }
 
+// failFastArgs appends --fail-fast once the toggle is set; the CLI's own
+// default (attempt every input) is passed as no flag at all. Like every
+// option it travels before the -- separator so leading-dash file names
+// stay positional inputs.
+func (j *job) failFastArgs(args []string) []string {
+	if j.failFast {
+		return append(args, "--fail-fast")
+	}
+	return args
+}
+
 // conflictArgs appends --on-conflict once the policy differs from the
 // CLI's rename default. Like every option it travels before the --
 // separator so leading-dash file names stay positional inputs.
@@ -288,6 +300,7 @@ func (j *job) args() []string {
 			args = append(args, "-s", j.suffix)
 		}
 		args = j.conflictArgs(args)
+		args = j.failFastArgs(args)
 		args = append(args, "--")
 		return append(args, j.files...)
 	case "optimize":
@@ -305,6 +318,7 @@ func (j *job) args() []string {
 			args = append(args, "-s", j.suffix)
 		}
 		args = j.conflictArgs(args)
+		args = j.failFastArgs(args)
 		args = append(args, "--")
 		return append(args, j.files...)
 	case "resize":
@@ -317,6 +331,7 @@ func (j *job) args() []string {
 			args = append(args, "-s", j.suffix)
 		}
 		args = j.conflictArgs(args)
+		args = j.failFastArgs(args)
 		args = append(args, "--")
 		return append(args, j.files...)
 	default:

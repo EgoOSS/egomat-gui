@@ -42,6 +42,14 @@ it prints each planned input, output, operation, and conflict decision
 in the log view and writes nothing. The status bar says so while the
 plan runs and again when it finishes.
 
+### Stop on first error
+
+The **Stop on first error** checkbox sits beneath the dry-run toggle,
+always visible. When it is checked, egomat runs with `--fail-fast` and
+stops the batch after the first failed file; when it is left unchecked,
+the CLI's own default applies and every input is attempted. Remembered
+with the other options.
+
 ## Tests
 
 ```sh

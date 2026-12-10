@@ -74,25 +74,26 @@ type gui struct {
 	conflictSkipAll bool
 	conflictMu      sync.Mutex
 
-	filesList    *widget.List
-	actionSelect *widget.Select
-	formatSelect *widget.Select
-	qualitySlide *widget.Slider
-	qualityLabel *widget.Label
-	levelSelect  *widget.Select
-	geometry     *widget.Entry
-	backupCheck  *widget.Check
-	dryRunCheck  *widget.Check
-	conflictSel  *widget.Select
-	outdir       *widget.Entry
-	suffix       *widget.Entry
-	status       *widget.Label
-	log          *widget.Entry
-	runBtn       *widget.Button
-	cancelBtn    *widget.Button
-	trayShow     *fyne.MenuItem
-	trayRepeat   *fyne.MenuItem
-	trayMenu     *fyne.Menu
+	filesList     *widget.List
+	actionSelect  *widget.Select
+	formatSelect  *widget.Select
+	qualitySlide  *widget.Slider
+	qualityLabel  *widget.Label
+	levelSelect   *widget.Select
+	geometry      *widget.Entry
+	backupCheck   *widget.Check
+	dryRunCheck   *widget.Check
+	failFastCheck *widget.Check
+	conflictSel   *widget.Select
+	outdir        *widget.Entry
+	suffix        *widget.Entry
+	status        *widget.Label
+	log           *widget.Entry
+	runBtn        *widget.Button
+	cancelBtn     *widget.Button
+	trayShow      *fyne.MenuItem
+	trayRepeat    *fyne.MenuItem
+	trayMenu      *fyne.Menu
 
 	convertPanel  *fyne.Container
 	optimizePanel *fyne.Container
@@ -205,6 +206,9 @@ func (g *gui) buildWindow() {
 	// always visible, so planning before writing is a deliberate choice a
 	// user can see at a glance — never a hidden checkbox.
 	g.dryRunCheck = widget.NewCheck("Plan first (dry run) — show what egomat would do, write nothing", nil)
+	// Stop on first error is equally explicit: the CLI's own default (attempt
+	// every input) stays what happens when the box is left unchecked.
+	g.failFastCheck = widget.NewCheck("Stop on first error — by default every file is attempted", nil)
 
 	g.convertPanel = container.NewVBox(
 		widget.NewForm(
@@ -241,6 +245,7 @@ func (g *gui) buildWindow() {
 		container.NewHBox(addBtn, addDirBtn, removeBtn, clearBtn),
 		widget.NewSeparator(),
 		g.dryRunCheck,
+		g.failFastCheck,
 		widget.NewSeparator(),
 	)
 	center := container.NewVSplit(g.filesList, g.log)
@@ -292,6 +297,7 @@ func (g *gui) buildWindow() {
 	}
 	g.backupCheck.SetChecked(pref.BoolWithFallback("backup", false))
 	g.dryRunCheck.SetChecked(pref.BoolWithFallback("dryrun", false))
+	g.failFastCheck.SetChecked(pref.BoolWithFallback("failfast", false))
 	g.qualitySlide.SetValue(defaultQuality(g.formatSelect.Selected))
 	g.syncQualityControl()
 	g.showOptions()
@@ -533,6 +539,7 @@ func (g *gui) currentJob() (*job, string) {
 		onConflict: conflictValue(g.conflictSel.Selected),
 		backup:     g.backupCheck.Checked,
 		dryRun:     g.dryRunCheck.Checked,
+		failFast:   g.failFastCheck.Checked,
 	}
 	switch g.actionSelect.Selected {
 	case "Convert":
@@ -791,4 +798,5 @@ func (g *gui) savePrefs() {
 	p.SetString("conflict", g.conflictSel.Selected)
 	p.SetBool("backup", g.backupCheck.Checked)
 	p.SetBool("dryrun", g.dryRunCheck.Checked)
+	p.SetBool("failfast", g.failFastCheck.Checked)
 }

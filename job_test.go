@@ -327,6 +327,63 @@ func TestJobArgsDryRun(t *testing.T) {
 	}
 }
 
+func TestJobArgsFailFast(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name string
+		job  job
+		want []string
+	}{
+		{
+			name: "convert fail-fast before the -- separator",
+			job: job{
+				action: "convert", files: []string{"/tmp/a.png"},
+				format: "webp", failFast: true,
+			},
+			want: []string{"convert", "-f", "webp", "--fail-fast", "--", "/tmp/a.png"},
+		},
+		{
+			name: "optimize fail-fast with level and backup",
+			job: job{
+				action: "optimize", files: []string{"/tmp/a.jpg"},
+				level: "aggressive", backup: true, failFast: true,
+			},
+			want: []string{"optimize", "-l", "aggressive", "--backup", "--fail-fast", "--", "/tmp/a.jpg"},
+		},
+		{
+			name: "resize fail-fast keeps leading-dash file names positional",
+			job: job{
+				action: "resize", files: []string{"/tmp/-dash.png"},
+				geometry: "1920", failFast: true,
+			},
+			want: []string{"resize", "1920", "--fail-fast", "--", "/tmp/-dash.png"},
+		},
+		{
+			name: "fail-fast combines with dry-run and conflict policy",
+			job: job{
+				action: "convert", files: []string{"/tmp/a.png"},
+				format: "avif", dryRun: true, onConflict: "skip", failFast: true,
+			},
+			want: []string{"convert", "--dry-run", "-f", "avif", "--on-conflict", "skip", "--fail-fast", "--", "/tmp/a.png"},
+		},
+		{
+			name: "unchecked keeps the CLI's attempt-every-input default",
+			job: job{
+				action: "optimize", files: []string{"/tmp/a.jpg"}, failFast: false,
+			},
+			want: []string{"optimize", "--", "/tmp/a.jpg"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			if got := tt.job.args(); !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("args() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestJobArgsUnknownAction(t *testing.T) {
 	t.Parallel()
 	if got := (&job{action: "nope"}).args(); got != nil {
