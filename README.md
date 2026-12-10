@@ -50,6 +50,22 @@ stops the batch after the first failed file; when it is left unchecked,
 the CLI's own default applies and every input is attempted. Remembered
 with the other options.
 
+## Safety
+
+The window delegates image work to `egomat` and adds only interaction. It
+never runs a shell, always puts inputs after `--`, and starts every job in
+its own process group. Cancelling, quitting, closing the window without a
+tray, or the app being stopped by a signal or session logout signals that
+group (SIGTERM, then SIGKILL after 2 s) and waits briefly for the CLI's own
+traps to remove temporary files, so quitting does not orphan an encoder.
+
+Output from the child is bounded twice: each line is capped at 16 KiB, and
+the queue feeding the window is capped by line count and bytes. If a job
+prints faster than the window can repaint, the dropped lines are reported in
+the log instead of growing memory without limit. File names and child output
+are stripped of C0/DEL/C1 control characters before they reach a label or
+the log, so a hostile name cannot forge log lines or rewrite the display.
+
 ## Tests
 
 ```sh

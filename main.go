@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -38,6 +39,18 @@ var imageExts = map[string]bool{
 	".tif": true, ".tiff": true, ".svg": true, ".svgz": true, ".ico": true,
 }
 
+// imageExtList returns the accepted extensions sorted, so the file-dialog
+// filter and the file-list check share one source of truth and can never
+// drift apart.
+func imageExtList() []string {
+	out := make([]string, 0, len(imageExts))
+	for ext := range imageExts {
+		out = append(out, ext)
+	}
+	slices.Sort(out)
+	return out
+}
+
 // conflictLabels mirror the CLI's --on-conflict choices; the default is
 // marked on its label and passed as no flag at all.
 var conflictLabels = []string{"rename (default)", "skip", "overwrite", "ask"}
@@ -59,12 +72,26 @@ type gui struct {
 	lastJob    *job
 	cancel     context.CancelFunc
 	jobDone    chan struct{}
+	jobMu      sync.Mutex
 	isRunning  bool
 	isTrayOn   bool
 	isVisible  bool
 	isQuitting bool
-	logLines   []string
-	logBytes   int
+	// shutdown is set by Fyne's stop hook, which can run after the window is
+	// already torn down. It tells the job goroutine not to touch widgets then.
+	shutdown atomic.Bool
+	logLines []string
+	logBytes int
+
+	// The child can print far faster than the window can repaint. Lines are
+	// therefore collected in a bounded queue and drained by a single main-
+	// thread flush instead of one fyne.Do closure per line, which would grow
+	// without limit under a chatty (or hostile) child.
+	logMu           sync.Mutex
+	logPending      []string
+	logPendingBytes int
+	logDropped      int
+	logScheduled    bool
 
 	// The window's own dialog for the CLI's conflict prompt (--on-conflict
 	// ask): egomat never opens a UI of its own. Touched only on the main
@@ -139,11 +166,35 @@ func main() {
 		logLines:  []string{},
 	}
 	g.buildWindow()
+	g.installShutdownGuard()
 	g.setupTray(!noTray)
 	g.addPaths(cliFiles)
 	g.refreshFiles()
 	g.showWindow()
 	a.Run()
+}
+
+// installShutdownGuard makes every way out of the app cancel the active
+// job and give its process group time to clean up. The Quit path already
+// does this, but a signal or session logout stops Fyne's driver directly;
+// this hook is the backstop that keeps that path from orphaning egomat.
+func (g *gui) installShutdownGuard() {
+	g.app.Lifecycle().SetOnStopped(func() {
+		g.shutdown.Store(true)
+		cancel, done := g.activeJob()
+		if cancel != nil {
+			cancel()
+		}
+		if done == nil {
+			return
+		}
+		// SIGTERM goes out immediately, SIGKILL follows after 2 s, and the
+		// pipes are force-closed at 3 s; four seconds covers all three.
+		select {
+		case <-done:
+		case <-time.After(4 * time.Second):
+		}
+	})
 }
 
 func (g *gui) buildWindow() {
@@ -156,7 +207,7 @@ func (g *gui) buildWindow() {
 		func() int { return len(g.files) },
 		func() fyne.CanvasObject { return widget.NewLabel("template") },
 		func(id widget.ListItemID, obj fyne.CanvasObject) {
-			obj.(*widget.Label).SetText(g.files[id])
+			obj.(*widget.Label).SetText(sanitizeDisplay(g.files[id]))
 		},
 	)
 	g.filesList.OnSelected = func(id widget.ListItemID) { g.lastIndex = id }
@@ -265,6 +316,19 @@ func (g *gui) buildWindow() {
 		}
 		g.addPaths(dropped)
 	})
+	// Install the interception in both modes. With a tray, closing hides the
+	// window and keeps the app alive. Without one it must still go through
+	// quit, so a running job is cancelled and its process group reaped
+	// instead of being orphaned by an immediate app exit.
+	g.win.SetCloseIntercept(func() {
+		if g.isTrayOn {
+			g.isVisible = false
+			g.win.Hide()
+			g.syncTray()
+			return
+		}
+		g.quit()
+	})
 
 	pref := g.app.Preferences()
 	savedAction := pref.StringWithFallback("action", "Convert")
@@ -328,18 +392,12 @@ func (g *gui) setupTray(enabled bool) {
 		g.trayShow,
 		g.trayRepeat,
 		fyne.NewMenuItemSeparator(),
-		&fyne.MenuItem{Label: "Quit Egomat", IsQuit: true, Action: func() { g.quit() }},
+		// Deliberately not IsQuit: Fyne would stop the app before quit can
+		// cancel the job and wait for egomat's traps to clean up.
+		fyne.NewMenuItem("Quit Egomat", func() { g.quit() }),
 	)
 	desk.SetSystemTrayIcon(fyne.NewStaticResource("icon.png", iconPNG))
 	desk.SetSystemTrayMenu(g.trayMenu)
-
-	// Closing the window keeps the tray alive; quit comes from the tray menu
-	// or the Quit button.
-	g.win.SetCloseIntercept(func() {
-		g.isVisible = false
-		g.win.Hide()
-		g.syncTray()
-	})
 }
 
 func (g *gui) syncTray() {
@@ -377,23 +435,50 @@ func (g *gui) toggleWindow() {
 	g.syncTray()
 }
 
+func (g *gui) setActiveJob(cancel context.CancelFunc, done chan struct{}) {
+	g.jobMu.Lock()
+	g.cancel = cancel
+	g.jobDone = done
+	g.jobMu.Unlock()
+}
+
+func (g *gui) clearActiveJob() {
+	g.jobMu.Lock()
+	g.cancel = nil
+	g.jobDone = nil
+	g.jobMu.Unlock()
+}
+
+func (g *gui) activeJob() (context.CancelFunc, chan struct{}) {
+	g.jobMu.Lock()
+	defer g.jobMu.Unlock()
+	return g.cancel, g.jobDone
+}
+
 func (g *gui) quit() {
 	if g.isQuitting {
 		return
 	}
 	g.isQuitting = true
-	if !g.isRunning || g.jobDone == nil {
+	cancel, done := g.activeJob()
+	if !g.isRunning || done == nil {
 		g.app.Quit()
 		return
 	}
-	done := g.jobDone
-	if g.cancel != nil {
-		g.cancel()
+	if g.status != nil {
+		g.status.SetText("Stopping the running job…")
+	}
+	if cancel != nil {
+		cancel()
 	}
 	go func() {
+		// The cap must outlast the job's own teardown: SIGTERM first,
+		// SIGKILL escalation 2 s later, pipes force-closed by WaitDelay at
+		// 3 s. Quitting earlier could exit the process before the group
+		// ever receives SIGKILL and leave an orphaned encoder behind.
 		select {
 		case <-done:
-		case <-time.After(2 * time.Second):
+		case <-time.After(4 * time.Second):
 		}
 		fyne.Do(func() { g.app.Quit() })
 	}()
@@ -411,10 +496,7 @@ func (g *gui) onAddFiles() {
 		defer rc.Close()
 		g.addPaths([]string{rc.URI().Path()})
 	}, g.win)
-	d.SetFilter(storage.NewExtensionFileFilter([]string{
-		".png", ".jpg", ".jpeg", ".jfif", ".webp", ".avif",
-		".gif", ".bmp", ".tif", ".tiff", ".svg", ".svgz", ".ico",
-	}))
+	d.SetFilter(storage.NewExtensionFileFilter(imageExtList()))
 	d.Show()
 }
 
@@ -581,7 +663,7 @@ func (g *gui) startJob(j *job) {
 
 	bin, err := findEgomat()
 	if err != nil {
-		msg := err.Error()
+		msg := sanitizeDisplay(err.Error())
 		g.status.SetText(msg)
 		g.log.SetText(msg)
 		return
@@ -591,6 +673,12 @@ func (g *gui) startJob(j *job) {
 	g.resetConflictSkipAll()
 	g.logLines = g.logLines[:0]
 	g.logBytes = 0
+	g.logMu.Lock()
+	g.logPending = nil
+	g.logPendingBytes = 0
+	g.logDropped = 0
+	g.logScheduled = false
+	g.logMu.Unlock()
 	g.log.SetText("")
 	g.isRunning = true
 	g.runBtn.Disable()
@@ -604,20 +692,20 @@ func (g *gui) startJob(j *job) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
-	g.cancel = cancel
-	g.jobDone = done
+	g.setActiveJob(cancel, done)
 
 	go func() {
-		err := runJob(ctx, bin, j, func(line string) {
-			fyne.Do(func() { g.appendLog(line) })
-		}, g.askConflict)
+		err := runJob(ctx, bin, j, g.queueLog, g.askConflict)
 		close(done)
+		if g.shutdown.Load() {
+			return
+		}
 		fyne.Do(func() { g.finishJob(j, err) })
 	}()
 }
 
 func (g *gui) repeatLast() {
-	if g.lastJob == nil {
+	if g.lastJob == nil || g.shutdown.Load() {
 		return
 	}
 	if !g.isVisible {
@@ -629,16 +717,21 @@ func (g *gui) repeatLast() {
 }
 
 func (g *gui) onCancel() {
-	if g.cancel != nil {
+	if cancel, _ := g.activeJob(); cancel != nil {
 		g.status.SetText("Cancelling…")
-		g.cancel()
+		cancel()
 	}
 }
 
 func (g *gui) finishJob(j *job, err error) {
+	if g.shutdown.Load() {
+		return
+	}
+	// Drain whatever the child printed before the queue's own scheduled
+	// flush gets a turn, so the log is complete when the status changes.
+	g.flushLog()
 	g.isRunning = false
-	g.cancel = nil
-	g.jobDone = nil
+	g.clearActiveJob()
 	// If a conflict dialog is still open, close it and release the prompt
 	// goroutine; the choice no longer matters once the job has ended.
 	g.answerConflict("skip")
@@ -656,10 +749,10 @@ func (g *gui) finishJob(j *job, err error) {
 		text = "Cancelled."
 		title = "Egomat — cancelled"
 	case err != nil:
-		text = "Failed: " + err.Error()
+		text = "Failed: " + sanitizeDisplay(err.Error())
 		title = "Egomat — failed"
 	}
-	g.status.SetText(text)
+	g.status.SetText(sanitizeDisplay(text))
 	g.syncTray()
 	if !g.isQuitting {
 		g.app.SendNotification(fyne.NewNotification(title, text))
@@ -677,6 +770,9 @@ func (g *gui) finishJob(j *job, err error) {
 // stay responsive in the meantime because this goroutine is not the one
 // reading the child's output.
 func (g *gui) askConflict(name string) string {
+	if g.shutdown.Load() {
+		return "skip"
+	}
 	g.conflictMu.Lock()
 	skipAll := g.conflictSkipAll
 	g.conflictMu.Unlock()
@@ -687,16 +783,17 @@ func (g *gui) askConflict(name string) string {
 	ready := make(chan struct{})
 	fyne.Do(func() {
 		defer close(ready)
-		if !g.isRunning {
-			// The job ended before the dialog could open; answer skip so
-			// this prompt goroutine does not linger.
+		if g.shutdown.Load() || !g.isRunning {
+			// The job ended, or the app is stopping, before the dialog
+			// could open; answer skip so this prompt goroutine does not
+			// linger.
 			answer <- "skip"
 			return
 		}
 		if !g.isVisible {
 			g.showWindow()
 		}
-		prompt := widget.NewLabel(name + " already exists. What should egomat do?")
+		prompt := widget.NewLabel(sanitizeDisplay(name) + " already exists. What should egomat do?")
 		prompt.Wrapping = fyne.TextWrapWord
 		d := dialog.NewCustomWithoutButtons("Output file exists", container.NewVBox(
 			prompt,
@@ -750,7 +847,28 @@ const (
 	maxLogLines     = 2000
 	maxLogBytes     = 1 << 20
 	maxLogLineBytes = 16 << 10
+
+	// The pending queue is bounded too. Without this, a child that prints
+	// faster than Fyne repaints would enqueue one closure (and one string)
+	// per line without limit, even though the visible log is capped.
+	maxPendingLogLines = maxLogLines * 2
+	maxPendingLogBytes = 1 << 20
 )
+
+// sanitizeDisplay removes C0 controls, DEL, and UTF-8 C1 controls from text
+// that comes from the file system or the child, matching the CLI's
+// sanitize_display. A file name is data, never an instruction: an escape
+// sequence or newline must not rewrite the window's log or file list.
+// Invalid UTF-8 is dropped so every label receives a well-formed string.
+func sanitizeDisplay(s string) string {
+	s = strings.ToValidUTF8(s, "")
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
+			return -1
+		}
+		return r
+	}, s)
+}
 
 func boundLogLine(line string) string {
 	if len(line) <= maxLogLineBytes {
@@ -764,9 +882,69 @@ func boundLogLine(line string) string {
 	return line[:end] + marker
 }
 
+// queueLog accepts a line from the job goroutine. It bounds the line and
+// appends it to a capped queue, scheduling at most one main-thread flush
+// for the whole batch. Emitting straight through fyne.Do per line would
+// make the UI queue an unbounded memory sink under heavy child output.
+func (g *gui) queueLog(line string) {
+	if g.shutdown.Load() {
+		return
+	}
+	line = boundLogLine(sanitizeDisplay(line))
+
+	g.logMu.Lock()
+	if len(g.logPending) >= maxPendingLogLines ||
+		g.logPendingBytes+len(line) > maxPendingLogBytes {
+		g.logDropped++
+		g.logMu.Unlock()
+		return
+	}
+	g.logPending = append(g.logPending, line)
+	g.logPendingBytes += len(line)
+	schedule := !g.logScheduled
+	g.logScheduled = true
+	g.logMu.Unlock()
+
+	if schedule {
+		fyne.Do(g.flushLog)
+	}
+}
+
+// flushLog drains the pending queue on the main thread. Dropped lines are
+// reported rather than silently vanishing: the end-of-job summary is more
+// useful than a log that pretends it was complete.
+func (g *gui) flushLog() {
+	g.logMu.Lock()
+	pending := g.logPending
+	dropped := g.logDropped
+	g.logPending = nil
+	g.logPendingBytes = 0
+	g.logDropped = 0
+	g.logScheduled = false
+	g.logMu.Unlock()
+
+	// Never touch widgets once Fyne has stopped: the event loop may already
+	// have destroyed the canvases this log would repaint.
+	if g.shutdown.Load() {
+		return
+	}
+	if dropped > 0 {
+		marker := "egomat-gui: dropped " + itoa(dropped) +
+			" log line(s); the window could not keep up"
+		pending = append(pending, marker)
+	}
+	if len(pending) > 0 {
+		g.appendLogLines(pending)
+	}
+}
+
 func (g *gui) appendLog(line string) {
-	for _, line := range strings.Split(line, "\n") {
-		line = boundLogLine(line)
+	g.appendLogLines(strings.Split(line, "\n"))
+}
+
+func (g *gui) appendLogLines(lines []string) {
+	for _, line := range lines {
+		line = boundLogLine(sanitizeDisplay(line))
 		if len(g.logLines) > 0 {
 			g.logBytes++ // newline separator in the rendered log
 		}
@@ -792,9 +970,11 @@ func (g *gui) savePrefs() {
 	p.SetString("action", g.actionSelect.Selected)
 	p.SetString("format", g.formatSelect.Selected)
 	p.SetString("level", g.levelSelect.Selected)
-	p.SetString("geometry", g.geometry.Text)
-	p.SetString("outdir", g.outdir.Text)
-	p.SetString("suffix", g.suffix.Text)
+	// Remember exactly what a job would use: currentJob trims these
+	// before validation, so the saved values are trimmed the same way.
+	p.SetString("geometry", strings.TrimSpace(g.geometry.Text))
+	p.SetString("outdir", strings.TrimSpace(g.outdir.Text))
+	p.SetString("suffix", strings.TrimSpace(g.suffix.Text))
 	p.SetString("conflict", g.conflictSel.Selected)
 	p.SetBool("backup", g.backupCheck.Checked)
 	p.SetBool("dryrun", g.dryRunCheck.Checked)

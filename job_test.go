@@ -407,6 +407,18 @@ func TestRunJobReportsMissingBinary(t *testing.T) {
 	}
 }
 
+func TestRunJobCancelledBeforeStartIsNormalized(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	j := &job{action: "convert", files: []string{"/tmp/a.png"}, format: "webp"}
+	err := runJob(ctx, "/nonexistent/egomat", j, nil, nil)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("runJob() error = %v, want context.Canceled", err)
+	}
+}
+
 func TestRunJobCancelTerminatesProcessGroup(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()

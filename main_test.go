@@ -3,6 +3,7 @@ package main
 import (
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -28,6 +29,78 @@ func TestAppendLogBoundsBytesAndLines(t *testing.T) {
 	}
 	if got := len(strings.Join(g.logLines, "\n")); got != g.logBytes {
 		t.Errorf("tracked log size = %d, rendered size = %d", g.logBytes, got)
+	}
+}
+
+func TestSanitizeDisplay(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{name: "plain name unchanged", in: "my photo.webp", want: "my photo.webp"},
+		{name: "unicode name unchanged", in: "fotoğraf-界.png", want: "fotoğraf-界.png"},
+		{name: "escape sequence stripped", in: "a\x1b[31mred\x1b[0m", want: "a[31mred[0m"},
+		{name: "newline and tab stripped", in: "a\nb\tc", want: "abc"},
+		{name: "DEL and NUL stripped", in: "a\x7f\x00b", want: "ab"},
+		{name: "C1 control stripped", in: "a\u009bb", want: "ab"},
+		{name: "invalid UTF-8 stripped", in: "a" + string([]byte{0xff}) + "b", want: "ab"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			if got := sanitizeDisplay(tt.in); got != tt.want {
+				t.Errorf("sanitizeDisplay(%q) = %q, want %q", tt.in, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestQueueLogBoundsPendingAndReportsDrops(t *testing.T) {
+	t.Parallel()
+	// Pretend a flush is already queued: queueLog then must not call into
+	// Fyne, which is not running in a unit test.
+	g := &gui{logScheduled: true}
+	line := strings.Repeat("x", maxLogLineBytes)
+	for range maxPendingLogLines + 100 {
+		g.queueLog(line)
+	}
+	if len(g.logPending) == 0 || len(g.logPending) > maxPendingLogLines {
+		t.Fatalf("pending queue has %d lines, want between 1 and %d", len(g.logPending), maxPendingLogLines)
+	}
+	if g.logPendingBytes > maxPendingLogBytes {
+		t.Fatalf("pending queue has %d bytes, want at most %d", g.logPendingBytes, maxPendingLogBytes)
+	}
+	if g.logDropped == 0 {
+		t.Fatal("queue never reported drops under sustained output")
+	}
+
+	g.flushLog()
+	if g.logPending != nil || g.logPendingBytes != 0 || g.logDropped != 0 || g.logScheduled {
+		t.Errorf("flush left queue state behind: lines=%d bytes=%d dropped=%d scheduled=%v",
+			len(g.logPending), g.logPendingBytes, g.logDropped, g.logScheduled)
+	}
+	joined := strings.Join(g.logLines, "\n")
+	if !strings.Contains(joined, "dropped ") || !strings.Contains(joined, "could not keep up") {
+		t.Errorf("dropped lines were not reported: %q", joined[:min(200, len(joined))])
+	}
+	if len(g.logLines) > maxLogLines || g.logBytes > maxLogBytes {
+		t.Errorf("visible log exceeds bounds: %d lines, %d bytes", len(g.logLines), g.logBytes)
+	}
+}
+
+func TestQueueLogCountsEmptyLines(t *testing.T) {
+	t.Parallel()
+	g := &gui{logScheduled: true}
+	for range maxPendingLogLines + 10 {
+		g.queueLog("")
+	}
+	if len(g.logPending) != maxPendingLogLines {
+		t.Errorf("pending queue has %d empty lines, want %d", len(g.logPending), maxPendingLogLines)
+	}
+	if g.logDropped != 10 {
+		t.Errorf("dropped %d empty lines, want 10", g.logDropped)
 	}
 }
 
@@ -90,6 +163,28 @@ func TestParseCLIArgs(t *testing.T) {
 				t.Errorf("files = %v, want %v", gotFiles, tt.wantFiles)
 			}
 		})
+	}
+}
+
+func TestImageExtListMatchesImageExts(t *testing.T) {
+	t.Parallel()
+	list := imageExtList()
+	if len(list) != len(imageExts) {
+		t.Fatalf("imageExtList() has %d entries, want %d", len(list), len(imageExts))
+	}
+	for _, ext := range list {
+		if !imageExts[ext] {
+			t.Errorf("imageExtList() has %q, which imageExts does not accept", ext)
+		}
+		if !strings.HasPrefix(ext, ".") || ext != strings.ToLower(ext) {
+			t.Errorf("imageExtList() entry %q is not a lowercase dotted extension", ext)
+		}
+	}
+	if !slices.IsSorted(list) {
+		t.Errorf("imageExtList() is not sorted: %v", list)
+	}
+	if !slices.Contains(list, ".png") || !slices.Contains(list, ".webp") {
+		t.Errorf("imageExtList() lost a core format: %v", list)
 	}
 }
 

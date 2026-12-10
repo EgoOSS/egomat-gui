@@ -559,6 +559,18 @@ func runJob(ctx context.Context, bin string, j *job, emit func(string), askConfl
 	cmd.Stderr = stderr
 
 	if err := cmd.Start(); err != nil {
+		if errors.Is(ctx.Err(), context.Canceled) {
+			return context.Canceled
+		}
+		if errors.Is(err, syscall.E2BIG) {
+			return fmt.Errorf("too many inputs for one egomat run; split the selection: %w", err)
+		}
+		if errors.Is(err, syscall.ENOENT) {
+			return errors.New("egomat is no longer available; install the Egomat CLI or fix PATH")
+		}
+		if errors.Is(err, syscall.EACCES) {
+			return errors.New("egomat is not executable; check its permissions or reinstall the CLI")
+		}
 		return fmt.Errorf("starting egomat: %w", err)
 	}
 
