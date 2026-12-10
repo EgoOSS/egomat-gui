@@ -33,8 +33,12 @@ var iconPNG []byte
 
 const appID = "com.github.alptekinege.egomat.gui"
 
+// imageExts are the extensions the file dialog offers first. They mirror
+// the CLI's own list of formats it can read. The window does not refuse a
+// file for its name: egomat reads a format from the content, and a file
+// whose name lies about it is still a file egomat can convert.
 var imageExts = map[string]bool{
-	".png": true, ".jpg": true, ".jpeg": true, ".jfif": true,
+	".png": true, ".jpg": true, ".jpeg": true, ".jpe": true, ".jfif": true,
 	".webp": true, ".avif": true, ".gif": true, ".bmp": true,
 	".tif": true, ".tiff": true, ".svg": true, ".svgz": true, ".ico": true,
 }
@@ -63,6 +67,47 @@ func conflictValue(label string) string {
 	return value
 }
 
+// maxRememberedValue bounds what the window keeps in its preferences, so a
+// pasted-in path cannot grow the settings file without limit.
+const maxRememberedValue = 4096
+
+// rememberedGeometry returns the size the window is willing to remember: a
+// size the CLI would accept. A value the CLI refuses is not restored
+// either, so the window never shows a size that cannot be run.
+func rememberedGeometry(s string) string {
+	if s == "" || len(s) > maxRememberedValue {
+		return ""
+	}
+	if !validGeometry(s) {
+		return ""
+	}
+	return s
+}
+
+// rememberedSuffix returns the suffix the window is willing to remember:
+// one the CLI would accept as part of an output file name.
+func rememberedSuffix(s string) string {
+	if s == "" || len(s) > maxRememberedValue {
+		return ""
+	}
+	if !validSuffix(s) {
+		return ""
+	}
+	return s
+}
+
+// rememberedPath returns the folder the window is willing to remember: a
+// path the CLI can be given, and short enough to keep in the settings file.
+func rememberedPath(s string) string {
+	if s == "" || len(s) > maxRememberedValue {
+		return ""
+	}
+	if strings.IndexByte(s, 0) >= 0 {
+		return ""
+	}
+	return s
+}
+
 type gui struct {
 	app fyne.App
 	win fyne.Window
@@ -80,8 +125,13 @@ type gui struct {
 	// shutdown is set by Fyne's stop hook, which can run after the window is
 	// already torn down. It tells the job goroutine not to touch widgets then.
 	shutdown atomic.Bool
-	logLines []string
-	logBytes int
+	// shutdownCh is closed by the same hook. A prompt waiting for the user
+	// waits on it as well, so it never outlives the app: the answer the
+	// window would have given is "write nothing" instead.
+	shutdownCh   chan struct{}
+	shutdownOnce sync.Once
+	logLines     []string
+	logBytes     int
 
 	// The child can print far faster than the window can repaint. Lines are
 	// therefore collected in a bounded queue and drained by a single main-
@@ -127,10 +177,13 @@ type gui struct {
 	resizePanel   *fyne.Container
 }
 
-func parseCLIArgs(args []string) (bool, []string) {
-	noTray := false
+// parseCLIArgs reads the window's own arguments: the files to start with
+// and the options it knows. An argument that is neither a known option nor
+// a path is reported as ignored rather than dropped in silence, so a name
+// that starts with a dash is never lost without a word.
+func parseCLIArgs(args []string) (noTray bool, files []string, ignored []string) {
 	endOpts := false
-	files := []string{}
+	files = []string{}
 	for _, arg := range args {
 		if !endOpts {
 			if arg == "--" {
@@ -142,7 +195,9 @@ func parseCLIArgs(args []string) (bool, []string) {
 				continue
 			}
 			if strings.HasPrefix(arg, "-") {
-				// Unknown flags are ignored so the desktop entry can add extras.
+				// Unknown flags are ignored so the desktop entry can add
+				// extras, but the user is told they were passed over.
+				ignored = append(ignored, arg)
 				continue
 			}
 		}
@@ -150,28 +205,49 @@ func parseCLIArgs(args []string) (bool, []string) {
 			files = append(files, p)
 		}
 	}
-	return noTray, files
+	return noTray, files, ignored
 }
 
 func main() {
-	noTray, cliFiles := parseCLIArgs(os.Args[1:])
+	noTray, cliFiles, ignoredArgs := parseCLIArgs(os.Args[1:])
 
 	a := app.NewWithID(appID)
 	a.SetIcon(fyne.NewStaticResource("icon.png", iconPNG))
 
 	g := &gui{
-		app:       a,
-		files:     []string{},
-		lastIndex: -1,
-		logLines:  []string{},
+		app:        a,
+		files:      []string{},
+		lastIndex:  -1,
+		logLines:   []string{},
+		shutdownCh: make(chan struct{}),
 	}
 	g.buildWindow()
 	g.installShutdownGuard()
 	g.setupTray(!noTray)
-	g.addPaths(cliFiles)
+	_, refused := g.addPaths(cliFiles)
 	g.refreshFiles()
+	g.reportStartup(ignoredArgs, refused)
 	g.showWindow()
 	a.Run()
+}
+
+// reportStartup tells the user what the window left out of the batch it
+// was started with. A path that is not there, and an argument that is
+// neither a known option nor a path, are counted and named: a file the
+// user asked for is never lost without a word.
+func (g *gui) reportStartup(ignoredArgs []string, refused int) {
+	var notes []string
+	if len(ignoredArgs) > 0 {
+		notes = append(notes, itoa(len(ignoredArgs))+
+			" argument(s) ignored (use -- before a name that starts with a dash)")
+	}
+	if refused > 0 {
+		notes = append(notes, itoa(refused)+" path(s) could not be added")
+	}
+	if len(notes) == 0 {
+		return
+	}
+	g.status.SetText(g.status.Text + " — " + strings.Join(notes, "; "))
 }
 
 // installShutdownGuard makes every way out of the app cancel the active
@@ -180,7 +256,16 @@ func main() {
 // this hook is the backstop that keeps that path from orphaning egomat.
 func (g *gui) installShutdownGuard() {
 	g.app.Lifecycle().SetOnStopped(func() {
-		g.shutdown.Store(true)
+		g.shutdownOnce.Do(func() {
+			g.shutdown.Store(true)
+			if g.shutdownCh != nil {
+				close(g.shutdownCh)
+			}
+			// Release a prompt that is waiting for the user. Only the
+			// answer is touched here: the window may already be gone, so
+			// no widget is called on this path.
+			g.releaseConflictPrompt("skip")
+		})
 		cancel, done := g.activeJob()
 		if cancel != nil {
 			cancel()
@@ -207,7 +292,15 @@ func (g *gui) buildWindow() {
 		func() int { return len(g.files) },
 		func() fyne.CanvasObject { return widget.NewLabel("template") },
 		func(id widget.ListItemID, obj fyne.CanvasObject) {
-			obj.(*widget.Label).SetText(sanitizeDisplay(g.files[id]))
+			label := obj.(*widget.Label)
+			text := sanitizeDisplay(g.files[id])
+			if g.isFolder(id) {
+				// A folder is one entry, not one file: egomat walks it
+				// when the job runs, so the list says so rather than
+				// counting a file that is not there yet.
+				text += " (folder — egomat walks it)"
+			}
+			label.SetText(text)
 		},
 	)
 	g.filesList.OnSelected = func(id widget.ListItemID) { g.lastIndex = id }
@@ -350,9 +443,9 @@ func (g *gui) buildWindow() {
 	} else {
 		g.levelSelect.Selected = "balanced"
 	}
-	g.geometry.SetText(pref.StringWithFallback("geometry", ""))
-	g.outdir.SetText(pref.StringWithFallback("outdir", ""))
-	g.suffix.SetText(pref.StringWithFallback("suffix", ""))
+	g.geometry.SetText(rememberedGeometry(pref.StringWithFallback("geometry", "")))
+	g.outdir.SetText(rememberedPath(pref.StringWithFallback("outdir", "")))
+	g.suffix.SetText(rememberedSuffix(pref.StringWithFallback("suffix", "")))
 	savedConflict := pref.StringWithFallback("conflict", "rename (default)")
 	if slices.Contains(conflictLabels, savedConflict) {
 		g.conflictSel.Selected = savedConflict
@@ -362,7 +455,14 @@ func (g *gui) buildWindow() {
 	g.backupCheck.SetChecked(pref.BoolWithFallback("backup", false))
 	g.dryRunCheck.SetChecked(pref.BoolWithFallback("dryrun", false))
 	g.failFastCheck.SetChecked(pref.BoolWithFallback("failfast", false))
-	g.qualitySlide.SetValue(defaultQuality(g.formatSelect.Selected))
+	// The quality is remembered as the user left it. A format that was
+	// never chosen still starts at the CLI's own default for it, so the
+	// first run of a new format behaves like the command line.
+	if q := pref.IntWithFallback("quality", 0); q >= 1 && q <= 100 {
+		g.qualitySlide.SetValue(float64(q))
+	} else {
+		g.qualitySlide.SetValue(defaultQuality(g.formatSelect.Selected))
+	}
 	g.syncQualityControl()
 	g.showOptions()
 }
@@ -505,19 +605,32 @@ func (g *gui) onAddFolder() {
 		if err != nil || dir == nil {
 			return
 		}
-		g.addPaths(imagesIn(dir.Path()))
+		g.addPaths([]string{dir.Path()})
 	}, g.win)
 }
 
-func (g *gui) addFile(p string) bool {
+// addInput adds one path to the list: a file, or a folder the CLI walks on
+// its own.
+//
+// A file is not refused for its name. egomat reads the format from the
+// content, so a file called "photo.raw" that holds a PNG is an image to
+// egomat, and the window would have no business dropping it. What cannot
+// be read is reported by the CLI, per file.
+//
+// The window never expands a folder itself. The CLI's rules for one are
+// the ones that count — hidden entries pruned, directory symlinks not
+// followed, non-image files counted as skipped inputs — and they live in
+// one place, so a folder behaves the same whether it was dropped, chosen,
+// or named at startup.
+func (g *gui) addInput(p string) bool {
 	if p == "" {
 		return false
 	}
 	st, err := os.Stat(p)
-	if err != nil || !st.Mode().IsRegular() {
+	if err != nil {
 		return false
 	}
-	if !imageExts[strings.ToLower(filepath.Ext(p))] {
+	if !st.IsDir() && !st.Mode().IsRegular() {
 		return false
 	}
 	if slices.Contains(g.files, p) {
@@ -527,27 +640,35 @@ func (g *gui) addFile(p string) bool {
 	return true
 }
 
-func (g *gui) addPaths(paths []string) {
-	changed := false
+// addPaths adds the given paths to the list. It reports how many were
+// added and how many were left out: a path that is not there, or not a
+// file or a folder, is counted as refused rather than dropped in silence.
+func (g *gui) addPaths(paths []string) (added int, refused int) {
 	for _, p := range paths {
 		if p == "" {
 			continue
 		}
-		if st, err := os.Stat(p); err == nil && st.IsDir() {
-			for _, f := range imagesIn(p) {
-				if g.addFile(f) {
-					changed = true
-				}
-			}
+		if g.addInput(p) {
+			added++
 			continue
 		}
-		if g.addFile(p) {
-			changed = true
+		if !slices.Contains(g.files, p) {
+			refused++
 		}
 	}
-	if changed {
+	if added > 0 {
 		g.refreshFiles()
 	}
+	return added, refused
+}
+
+// isFolder reports whether the list entry at id is a directory.
+func (g *gui) isFolder(id widget.ListItemID) bool {
+	if id < 0 || id >= len(g.files) {
+		return false
+	}
+	st, err := os.Stat(g.files[id])
+	return err == nil && st.IsDir()
 }
 
 func (g *gui) onRemoveFile() {
@@ -567,7 +688,23 @@ func (g *gui) onClearFiles() {
 
 func (g *gui) refreshFiles() {
 	g.filesList.Refresh()
-	g.status.SetText(itoa(len(g.files)) + " file(s) selected")
+	files, folders := 0, 0
+	for id := range g.files {
+		if g.isFolder(widget.ListItemID(id)) {
+			folders++
+			continue
+		}
+		files++
+	}
+	switch {
+	case folders == 0:
+		g.status.SetText(itoa(files) + " file(s) selected")
+	case files == 0:
+		g.status.SetText(itoa(folders) + " folder(s) selected — egomat walks them")
+	default:
+		g.status.SetText(itoa(files) + " file(s), " + itoa(folders) +
+			" folder(s) selected")
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -776,9 +913,19 @@ func (g *gui) finishJob(j *job, err error) {
 // together with that channel. A choice therefore can only reach the dialog
 // that asked for it, and the job-side dismissal (finishJob, shutdown)
 // always releases exactly one blocked prompt without ever blocking itself.
+//
+// The wait also ends when the app stops: a prompt that nobody can answer
+// any more gives the safe answer itself, so the child is never left
+// waiting on a window that is already gone.
 func (g *gui) askConflict(name string) string {
 	if g.shutdown.Load() {
 		return "skip"
+	}
+	select {
+	case <-g.shutdownCh:
+		// The app is already stopping: there is no window left to ask.
+		return "skip"
+	default:
 	}
 	g.conflictMu.Lock()
 	skipAll := g.conflictSkipAll
@@ -827,8 +974,22 @@ func (g *gui) askConflict(name string) string {
 		g.conflictMu.Unlock()
 		d.Show()
 	})
-	<-ready
-	return <-answer
+	select {
+	case <-ready:
+	case <-g.shutdownCh:
+		// The app is stopping before the dialog could open: nothing will
+		// ever answer, so the prompt gives the safe answer itself.
+		return "skip"
+	}
+	select {
+	case v := <-answer:
+		return v
+	case <-g.shutdownCh:
+		// The app is stopping: no answer will ever come, so the prompt
+		// gives the safe one itself instead of waiting for a window that
+		// is already gone.
+		return "skip"
+	}
 }
 
 // answerConflict dismisses the open conflict dialog with v on behalf of
@@ -842,6 +1003,8 @@ func (g *gui) answerConflict(v string) {
 // hideConflictDialog closes the open conflict dialog, delivering v to the
 // prompt goroutine that asked for it. Nothing is recorded any more, so a
 // job starting its next dialog cannot race the dismissal.
+//
+// It touches a widget, so it runs on the main thread only.
 func (g *gui) hideConflictDialog(v string) {
 	g.conflictMu.Lock()
 	d := g.conflictDialog
@@ -852,11 +1015,30 @@ func (g *gui) hideConflictDialog(v string) {
 	if d != nil {
 		d.Hide()
 	}
-	if ch != nil {
-		select {
-		case ch <- v:
-		default:
-		}
+	g.deliverConflictAnswer(ch, v)
+}
+
+// releaseConflictPrompt delivers v to a waiting prompt without touching
+// any widget. It is the path for a shutdown, where the window may already
+// be torn down and a widget call would be unsafe.
+func (g *gui) releaseConflictPrompt(v string) {
+	g.conflictMu.Lock()
+	ch := g.conflictAnswer
+	g.conflictDialog = nil
+	g.conflictAnswer = nil
+	g.conflictMu.Unlock()
+	g.deliverConflictAnswer(ch, v)
+}
+
+// deliverConflictAnswer hands v to the prompt goroutine. The delivery
+// cannot block: a prompt that already has its answer keeps it.
+func (g *gui) deliverConflictAnswer(ch chan string, v string) {
+	if ch == nil {
+		return
+	}
+	select {
+	case ch <- v:
+	default:
 	}
 }
 
@@ -880,15 +1062,44 @@ const (
 	maxPendingLogBytes = 1 << 20
 )
 
+// bidiControls are the invisible characters that let a name lie about what
+// it is. A right-to-left override turns "gnp.exe" into "exe.png" on
+// screen, and an isolate can hide the rest of a line from whoever reads
+// it. They are stripped from every name and every line the window shows,
+// so what the window displays is what the file is really called.
+//
+// The zero-width joiner and non-joiner are deliberately left alone: they
+// carry meaning in emoji sequences and in scripts that join letters.
+var bidiControls = map[rune]bool{
+	'\u00ad': true, // soft hyphen
+	'\u200e': true, // left-to-right mark
+	'\u200f': true, // right-to-left mark
+	'\u202a': true, // left-to-right embedding
+	'\u202b': true, // right-to-left embedding
+	'\u202c': true, // pop directional formatting
+	'\u202d': true, // left-to-right override
+	'\u202e': true, // right-to-left override
+	'\u2066': true, // left-to-right isolate
+	'\u2067': true, // right-to-left isolate
+	'\u2068': true, // first strong isolate
+	'\u2069': true, // pop directional isolate
+	'\ufeff': true, // zero width no-break space
+}
+
 // sanitizeDisplay removes C0 controls, DEL, and UTF-8 C1 controls from text
 // that comes from the file system or the child, matching the CLI's
 // sanitize_display. A file name is data, never an instruction: an escape
 // sequence or newline must not rewrite the window's log or file list.
 // Invalid UTF-8 is dropped so every label receives a well-formed string.
+//
+// The invisible direction controls are removed as well. The CLI writes
+// them to a terminal, where they are at least visible as odd columns;
+// in a window they would reorder a name silently, so the window shows
+// the name as it is.
 func sanitizeDisplay(s string) string {
 	s = strings.ToValidUTF8(s, "")
 	return strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) || bidiControls[r] {
 			return -1
 		}
 		return r
@@ -997,11 +1208,14 @@ func (g *gui) savePrefs() {
 	p.SetString("level", g.levelSelect.Selected)
 	// Remember exactly what a job would use: currentJob trims these
 	// before validation, so the saved values are trimmed the same way.
-	p.SetString("geometry", strings.TrimSpace(g.geometry.Text))
-	p.SetString("outdir", strings.TrimSpace(g.outdir.Text))
-	p.SetString("suffix", strings.TrimSpace(g.suffix.Text))
+	// A value the CLI would refuse is not remembered at all, so the
+	// window never restores a setting that cannot be run.
+	p.SetString("geometry", rememberedGeometry(strings.TrimSpace(g.geometry.Text)))
+	p.SetString("outdir", rememberedPath(strings.TrimSpace(g.outdir.Text)))
+	p.SetString("suffix", rememberedSuffix(strings.TrimSpace(g.suffix.Text)))
 	p.SetString("conflict", g.conflictSel.Selected)
 	p.SetBool("backup", g.backupCheck.Checked)
 	p.SetBool("dryrun", g.dryRunCheck.Checked)
 	p.SetBool("failfast", g.failFastCheck.Checked)
+	p.SetInt("quality", int(g.qualitySlide.Value))
 }

@@ -30,10 +30,21 @@ func openPTY() (master, slave *os.File, err error) {
 		m.Close()
 		return nil, nil, fmt.Errorf("pty slave number: %w", err)
 	}
-	s, err := os.OpenFile(fmt.Sprintf("/dev/pts/%d", n), os.O_RDWR|unix.O_NOCTTY|unix.O_CLOEXEC, 0)
+	name := fmt.Sprintf("/dev/pts/%d", n)
+	s, err := os.OpenFile(name, os.O_RDWR|unix.O_NOCTTY|unix.O_CLOEXEC, 0)
 	if err != nil {
 		m.Close()
 		return nil, nil, err
+	}
+	// Check that the slave really is the one the master owns. The number
+	// is read from the master before the slave is opened, so the window
+	// confirms the pair instead of trusting the name it looked up. The
+	// check reads the kernel's own name for the open file; when that is
+	// not available the pair is used as it is.
+	if link, err := os.Readlink(fmt.Sprintf("/proc/self/fd/%d", int(s.Fd()))); err == nil && link != name {
+		s.Close()
+		m.Close()
+		return nil, nil, fmt.Errorf("pty slave mismatch: expected %s, got %s", name, link)
 	}
 	return m, s, nil
 }

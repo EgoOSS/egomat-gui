@@ -150,11 +150,148 @@ func TestIsExecutableFile(t *testing.T) {
 	}
 }
 
-func TestImagesIn(t *testing.T) {
+// A binary every user on the machine may rewrite is not the program the
+// window should delegate to: it is how a second account would replace it.
+func TestIsExecutableFileRefusesWorldWritable(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
-	outside := t.TempDir()
+	writable := filepath.Join(dir, "shared")
+	if err := os.WriteFile(writable, []byte("x"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(writable, 0o777); err != nil {
+		t.Skipf("cannot relax the mode: %v", err)
+	}
+	if isExecutableFile(writable) {
+		t.Errorf("isExecutableFile(%q) = true for a world-writable file, want false", writable)
+	}
+	if got := egomatRefusalReason(writable); !strings.Contains(got, "rewrite") {
+		t.Errorf("egomatRefusalReason() = %q, want a reason about rewriting", got)
+	}
+}
 
+// The window says why it did not run a binary, so the user can fix it.
+func TestEgomatRefusalReasonNamesTheReason(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	plain := filepath.Join(dir, "plain")
+	if err := os.WriteFile(plain, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := egomatRefusalReason(plain); !strings.Contains(got, "not executable") {
+		t.Errorf("egomatRefusalReason() = %q, want a reason about the mode", got)
+	}
+	if got := egomatRefusalReason(filepath.Join(dir, "missing")); got == "" {
+		t.Error("egomatRefusalReason() = \"\" for a missing file")
+	}
+}
+
+// The child must not inherit the variables that run code inside it, and
+// the window's own settings must still reach it.
+func TestChildEnvDropsInjectionVariables(t *testing.T) {
+	t.Setenv("LD_PRELOAD", "/tmp/evil.so")
+	t.Setenv("LD_AUDIT", "/tmp/evil.so")
+	t.Setenv("BASH_ENV", "/tmp/evil.sh")
+	t.Setenv("ENV", "/tmp/evil.sh")
+	t.Setenv("IFS", ":")
+	t.Setenv("CDPATH", "/tmp")
+	t.Setenv("EGOMAT_UI", "dialog")
+	t.Setenv("KEEPME", "yes")
+
+	env := childEnv()
+	for _, kv := range env {
+		name, _, _ := strings.Cut(kv, "=")
+		if injectedEnv[name] {
+			t.Errorf("child environment kept %q", name)
+		}
+	}
+	if !slices.Contains(env, "KEEPME=yes") {
+		t.Error("child environment dropped an ordinary variable")
+	}
+	// The window's own settings come last, so they win over the parent's.
+	want := []string{"NO_COLOR=1", "EGOMAT_UI=none", "EGOMAT_PROGRESS=off"}
+	for _, kv := range want {
+		found := false
+		for _, got := range env {
+			if got == kv {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("child environment is missing %q", kv)
+		}
+	}
+	if env[len(env)-1] != "EGOMAT_PROGRESS=off" {
+		t.Errorf("window settings are not last in the child environment: %q", env[len(env)-1])
+	}
+}
+
+// The same, seen from the child: a fake egomat reports the variables it
+// was given, and none of them may have reached it.
+func TestRunJobChildDoesNotInheritInjectionVariables(t *testing.T) {
+	dir := t.TempDir()
+	script := filepath.Join(dir, "fake-egomat")
+	content := "#!/usr/bin/env bash\n" +
+		"echo \"preload=${LD_PRELOAD-unset}\"\n" +
+		"echo \"bashenv=${BASH_ENV-unset}\"\n" +
+		"echo \"ui=${EGOMAT_UI-unset}\"\n"
+	if err := os.WriteFile(script, []byte(content), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("LD_PRELOAD", "/tmp/evil.so")
+	t.Setenv("BASH_ENV", "/tmp/evil.sh")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	j := &job{action: "convert", files: []string{"/tmp/a.png"}, format: "webp"}
+	var got []string
+	if err := runJob(ctx, script, j, func(s string) { got = append(got, s) }, nil); err != nil {
+		t.Fatalf("runJob() error = %v", err)
+	}
+	for _, line := range got {
+		if strings.Contains(line, "/tmp/evil") {
+			t.Errorf("child environment leaked: %q", line)
+		}
+	}
+	if !slices.Contains(got, "preload=unset") || !slices.Contains(got, "bashenv=unset") {
+		t.Errorf("child did not report the stripped variables as unset: %v", got)
+	}
+	if !slices.Contains(got, "ui=none") {
+		t.Errorf("child did not receive the window's own EGOMAT_UI=none: %v", got)
+	}
+}
+
+// A batch holds a folder when one of its inputs is a directory; that is
+// what makes the CLI walk it.
+func TestJobHasFolder(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	file := filepath.Join(dir, "a.png")
+	if err := os.WriteFile(file, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if (&job{files: []string{file}}).hasFolder() {
+		t.Error("hasFolder() = true for a batch of plain files")
+	}
+	if !(&job{files: []string{file, dir}}).hasFolder() {
+		t.Error("hasFolder() = false for a batch holding a folder")
+	}
+	if (&job{files: []string{filepath.Join(dir, "gone")}}).hasFolder() {
+		t.Error("hasFolder() = true for a path that does not exist")
+	}
+}
+
+// A folder is never expanded by the window: it travels to the CLI as one
+// input, and the CLI walks it with its own rules. The window only decides
+// what may be added to the list.
+func TestAddInputKeepsFoldersWhole(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	sub := filepath.Join(dir, "album")
+	if err := os.Mkdir(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
 	for _, name := range []string{"b.png", "a.JPG", ".hidden.png", "notes.txt"} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte("x"), 0o644); err != nil {
 			t.Fatal(err)
@@ -163,17 +300,36 @@ func TestImagesIn(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(dir, "sub.png"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(outside, filepath.Join(dir, "linked.png")); err != nil {
-		t.Fatal(err)
+
+	g := &gui{}
+	if !g.addInput(dir) {
+		t.Fatal("addInput refused a folder")
 	}
-	if err := os.Symlink(filepath.Join(dir, "missing.png"), filepath.Join(dir, "broken.png")); err != nil {
-		t.Fatal(err)
+	if !g.addInput(filepath.Join(dir, "b.png")) {
+		t.Fatal("addInput refused an image file")
+	}
+	// The name is a hint, not a decision: egomat reads the content, so a
+	// file that is not named like an image is still a candidate.
+	if !g.addInput(filepath.Join(dir, "notes.txt")) {
+		t.Error("addInput refused a file because of its extension")
+	}
+	if g.addInput(filepath.Join(dir, "missing.png")) {
+		t.Error("addInput accepted a path that does not exist")
+	}
+	if g.addInput(filepath.Join(dir, "b.png")) {
+		t.Error("addInput accepted the same file twice")
 	}
 
-	got := imagesIn(dir)
-	want := []string{filepath.Join(dir, "a.JPG"), filepath.Join(dir, "b.png")}
-	if !reflect.DeepEqual(got, want) {
-		t.Errorf("imagesIn() = %v, want %v", got, want)
+	// The folder is one entry, not the files it holds: the CLI walks it.
+	want := []string{dir, filepath.Join(dir, "b.png"), filepath.Join(dir, "notes.txt")}
+	if !reflect.DeepEqual(g.files, want) {
+		t.Errorf("g.files = %v, want %v", g.files, want)
+	}
+	if !g.isFolder(0) {
+		t.Error("isFolder(0) = false for a folder entry")
+	}
+	if g.isFolder(1) {
+		t.Error("isFolder(1) = true for a file entry")
 	}
 }
 
@@ -456,18 +612,18 @@ func TestJobArgsDirectoryInputsUseRecursive(t *testing.T) {
 		want []string
 	}{
 		{
-			name: "a dropped folder is walked by the CLI, after --",
+			name: "a dropped folder is walked by the CLI, with the flag before --",
 			job: job{
 				action: "convert", files: []string{file, nested}, format: "webp",
 			},
-			want: []string{"convert", "-f", "webp", "--", file, nested, "--recursive"},
+			want: []string{"convert", "-f", "webp", "--recursive", "--", file, nested},
 		},
 		{
 			name: "optimize keeps its options before the separator",
 			job: job{
 				action: "optimize", files: []string{nested}, level: "light", dryRun: true,
 			},
-			want: []string{"optimize", "--dry-run", "-l", "light", "--", nested, "--recursive"},
+			want: []string{"optimize", "--dry-run", "-l", "light", "--recursive", "--", nested},
 		},
 		{
 			name: "plain files never grow the flag",
@@ -488,7 +644,7 @@ func TestJobArgsDirectoryInputsUseRecursive(t *testing.T) {
 			job: job{
 				action: "convert", files: []string{dashDir}, format: "png",
 			},
-			want: []string{"convert", "-f", "png", "--", dashDir, "--recursive"},
+			want: []string{"convert", "-f", "png", "--recursive", "--", dashDir},
 		},
 	}
 	for _, tt := range tests {

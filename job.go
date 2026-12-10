@@ -10,7 +10,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -155,58 +154,94 @@ func defaultQuality(format string) float64 {
 
 func itoa(i int) string { return strconv.Itoa(i) }
 
+// isExecutableFile reports whether path is a regular file the user may run.
+//
+// A file every user on the machine may write to is refused: no real
+// install leaves the helper binary world-writable, and a world-writable
+// copy is how a second account would replace the program this window
+// runs. The refusal happens here, before the path is ever executed.
 func isExecutableFile(path string) bool {
 	st, err := os.Stat(path)
 	if err != nil {
 		return false
 	}
-	return st.Mode().IsRegular() && st.Mode()&0o111 != 0
+	if !st.Mode().IsRegular() || st.Mode()&0o111 == 0 {
+		return false
+	}
+	return st.Mode()&0o002 == 0
 }
 
+// findEgomat locates the CLI the window delegates to: next to the window's
+// own executable first, then on PATH, then in ~/.local/bin.
+//
+// A candidate that exists but may not be trusted is skipped rather than
+// run, and the reason is reported when nothing else is found: the window
+// must never quietly delegate to a different binary than the one that was
+// on disk.
 func findEgomat() (string, error) {
+	refused := ""
+	reason := ""
+	note := func(path string, why string) {
+		if refused != "" {
+			return
+		}
+		refused = path
+		reason = why
+	}
 	if exe, err := os.Executable(); err == nil {
 		dir := filepath.Dir(exe)
 		for _, name := range []string{"egomat", "egomat.exe"} {
 			cand := filepath.Join(dir, name)
+			if !existsFile(cand) {
+				continue
+			}
 			if isExecutableFile(cand) {
 				return cand, nil
 			}
+			note(cand, egomatRefusalReason(cand))
 		}
 	}
 	if p, err := exec.LookPath("egomat"); err == nil {
-		return p, nil
+		if isExecutableFile(p) {
+			return p, nil
+		}
+		note(p, egomatRefusalReason(p))
 	}
 	if home, err := os.UserHomeDir(); err == nil {
 		cand := filepath.Join(home, ".local", "bin", "egomat")
 		if isExecutableFile(cand) {
 			return cand, nil
 		}
+		note(cand, egomatRefusalReason(cand))
+	}
+	if refused != "" {
+		return "", fmt.Errorf("egomat at %s was not run: %s",
+			sanitizeDisplay(refused), reason)
 	}
 	return "", errors.New("egomat is not on PATH; install the Egomat CLI or place egomat next to egomat-gui")
 }
 
-func imagesIn(dir string) []string {
-	ents, err := os.ReadDir(dir)
+// egomatRefusalReason says why a candidate binary may not be run.
+func egomatRefusalReason(path string) string {
+	st, err := os.Stat(path)
 	if err != nil {
-		return nil
+		return "it cannot be read"
 	}
-	out := []string{}
-	for _, e := range ents {
-		name := e.Name()
-		if strings.HasPrefix(name, ".") || e.IsDir() {
-			continue
-		}
-		p := filepath.Join(dir, name)
-		st, err := os.Stat(p)
-		if err != nil || !st.Mode().IsRegular() {
-			continue
-		}
-		if imageExts[strings.ToLower(filepath.Ext(p))] {
-			out = append(out, p)
-		}
+	if st.Mode()&0o111 == 0 {
+		return "it is not executable"
 	}
-	slices.Sort(out)
-	return out
+	if st.Mode()&0o002 != 0 {
+		return "every user on the machine may rewrite it; install it with owner-only permissions"
+	}
+	return "it cannot be run"
+}
+
+// existsFile reports whether path is present on disk, whatever its mode.
+// It separates "there is nothing there" from "what is there cannot be
+// run", so a refused candidate is reported instead of passed over.
+func existsFile(path string) bool {
+	st, err := os.Stat(path)
+	return err == nil && st.Mode().IsRegular()
 }
 
 // validate reports the first problem with the job settings, or an empty
@@ -301,20 +336,34 @@ func (j *job) conflictArgs(args []string) []string {
 // the same whether it was dropped, chosen, or named at startup.
 const recursiveFlag = "--recursive"
 
-// withFiles appends -- and the input paths, then recursiveFlag when the
-// batch holds a directory. Inputs always travel after --, so a leading
-// dash stays part of the name; -- is emitted even for an empty list, which
-// leaves the CLI with nothing to read. The flag is a fixed word and can
-// never be mistaken for a file name.
+// withFiles appends the input paths after the -- separator. Inputs always
+// travel after --, so a leading dash stays part of the name; -- is emitted
+// even for an empty list, which leaves the CLI with nothing to read.
+//
+// recursiveFlag travels before the separator, because the CLI stops reading
+// options at --: a flag placed after it would be taken for an input path,
+// and the CLI would then look for a file literally named "--recursive"
+// instead of walking the folder. The flag is a fixed word and can never be
+// mistaken for a file name.
 func (j *job) withFiles(args []string) []string {
+	if j.hasFolder() {
+		args = append(args, recursiveFlag)
+	}
 	args = append(args, "--")
 	args = append(args, j.files...)
+	return args
+}
+
+// hasFolder reports whether the batch holds a directory. The CLI walks a
+// directory only when --recursive is given; without it, a directory input
+// is a usage error that stops the batch before it starts.
+func (j *job) hasFolder() bool {
 	for _, f := range j.files {
 		if st, err := os.Stat(f); err == nil && st.IsDir() {
-			return append(args, recursiveFlag)
+			return true
 		}
 	}
-	return args
+	return false
 }
 
 func (j *job) args() []string {
@@ -471,6 +520,41 @@ func writeConflictAnswer(master *os.File, askConflict func(string) string, name 
 	_, _ = io.WriteString(master, answer+"\n")
 }
 
+// injectedEnv are the variables that let another program run code inside
+// the child instead of describing it:
+//
+//   - LD_PRELOAD and LD_AUDIT load a shared object into every process the
+//     child starts, so they redirect the backends to another library.
+//   - BASH_ENV and ENV are read by a non-interactive shell at startup, so
+//     they run a file of the caller's choosing.
+//   - IFS and CDPATH change how the shell splits words and searches for
+//     files, which is a way to make a script behave differently from what
+//     it looks like.
+//
+// The window's own settings are appended after the inherited environment,
+// so they win over anything the parent set.
+var injectedEnv = map[string]bool{
+	"LD_PRELOAD": true, "LD_AUDIT": true,
+	"BASH_ENV": true, "ENV": true,
+	"IFS": true, "CDPATH": true,
+}
+
+// childEnv builds the environment for egomat: the parent's environment
+// without the variables that would inject code into it, plus the window's
+// own settings.
+func childEnv() []string {
+	inherited := os.Environ()
+	env := make([]string, 0, len(inherited)+3)
+	for _, kv := range inherited {
+		name, _, ok := strings.Cut(kv, "=")
+		if ok && injectedEnv[name] {
+			continue
+		}
+		env = append(env, kv)
+	}
+	return append(env, "NO_COLOR=1", "EGOMAT_UI=none", "EGOMAT_PROGRESS=off")
+}
+
 func runJob(ctx context.Context, bin string, j *job, emit func(string), askConflict func(string) string) error {
 	if j == nil {
 		return errors.New("missing job")
@@ -487,7 +571,9 @@ func runJob(ctx context.Context, bin string, j *job, emit func(string), askConfl
 	// must never open its own (dialog) prompts or summary popups.
 	// EGOMAT_PROGRESS=off: keep ANSI progress redraws out of the GUI log
 	// even if the caller exported EGOMAT_PROGRESS=on.
-	cmd.Env = append(os.Environ(), "NO_COLOR=1", "EGOMAT_UI=none", "EGOMAT_PROGRESS=off")
+	// The rest of the environment is the parent's, minus the variables
+	// that inject code into the child.
+	cmd.Env = childEnv()
 	// Put egomat and its image backends in their own process group so
 	// cancellation sends SIGTERM to the entire group, letting egomat's trap
 	// remove temporary files and stopping orphaned encoders.
