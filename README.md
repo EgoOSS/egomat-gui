@@ -34,6 +34,14 @@ skip this file, or skip every remaining conflict. The CLI never opens a
 UI of its own: the window hands it a terminal-like stdin so its prompt
 appears in the job's stderr, detects it, and answers it from the dialog.
 
+### Plan (dry run)
+
+The **Plan first (dry run)** toggle sits on its own row beneath the file
+list, always visible. When it is checked, egomat runs with `--dry-run`:
+it prints each planned input, output, operation, and conflict decision
+in the log view and writes nothing. The status bar says so while the
+plan runs and again when it finishes.
+
 ## Tests
 
 ```sh

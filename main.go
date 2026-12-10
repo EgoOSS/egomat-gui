@@ -82,6 +82,7 @@ type gui struct {
 	levelSelect  *widget.Select
 	geometry     *widget.Entry
 	backupCheck  *widget.Check
+	dryRunCheck  *widget.Check
 	conflictSel  *widget.Select
 	outdir       *widget.Entry
 	suffix       *widget.Entry
@@ -200,6 +201,11 @@ func (g *gui) buildWindow() {
 	g.conflictSel = widget.NewSelect(conflictLabels, nil)
 	g.conflictSel.Selected = "rename (default)"
 
+	// The dry-run plan toggle is kept apart from the per-action options and
+	// always visible, so planning before writing is a deliberate choice a
+	// user can see at a glance — never a hidden checkbox.
+	g.dryRunCheck = widget.NewCheck("Plan first (dry run) — show what egomat would do, write nothing", nil)
+
 	g.convertPanel = container.NewVBox(
 		widget.NewForm(
 			widget.NewFormItem("Format", g.formatSelect),
@@ -233,6 +239,8 @@ func (g *gui) buildWindow() {
 		container.NewBorder(nil, nil, widget.NewLabel("Suffix:"), nil, g.suffix),
 		container.NewBorder(nil, nil, widget.NewLabel("Conflicts:"), nil, g.conflictSel),
 		container.NewHBox(addBtn, addDirBtn, removeBtn, clearBtn),
+		widget.NewSeparator(),
+		g.dryRunCheck,
 		widget.NewSeparator(),
 	)
 	center := container.NewVSplit(g.filesList, g.log)
@@ -283,6 +291,7 @@ func (g *gui) buildWindow() {
 		g.conflictSel.Selected = "rename (default)"
 	}
 	g.backupCheck.SetChecked(pref.BoolWithFallback("backup", false))
+	g.dryRunCheck.SetChecked(pref.BoolWithFallback("dryrun", false))
 	g.qualitySlide.SetValue(defaultQuality(g.formatSelect.Selected))
 	g.syncQualityControl()
 	g.showOptions()
@@ -523,6 +532,7 @@ func (g *gui) currentJob() (*job, string) {
 		suffix:     strings.TrimSpace(g.suffix.Text),
 		onConflict: conflictValue(g.conflictSel.Selected),
 		backup:     g.backupCheck.Checked,
+		dryRun:     g.dryRunCheck.Checked,
 	}
 	switch g.actionSelect.Selected {
 	case "Convert":
@@ -579,7 +589,11 @@ func (g *gui) startJob(j *job) {
 	g.runBtn.Disable()
 	g.cancelBtn.Enable()
 	g.syncTray()
-	g.status.SetText("Running egomat " + j.action + "…")
+	if j.dryRun {
+		g.status.SetText("Planning egomat " + j.action + " (dry run, nothing is written)…")
+	} else {
+		g.status.SetText("Running egomat " + j.action + "…")
+	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
@@ -626,6 +640,10 @@ func (g *gui) finishJob(j *job, err error) {
 
 	text := "Done: " + j.action + " finished."
 	title := "Egomat"
+	if j.dryRun {
+		text = "Done: " + j.action + " plan finished. Nothing was written."
+		title = "Egomat — plan"
+	}
 	switch {
 	case errors.Is(err, context.Canceled):
 		text = "Cancelled."
@@ -772,4 +790,5 @@ func (g *gui) savePrefs() {
 	p.SetString("suffix", g.suffix.Text)
 	p.SetString("conflict", g.conflictSel.Selected)
 	p.SetBool("backup", g.backupCheck.Checked)
+	p.SetBool("dryrun", g.dryRunCheck.Checked)
 }

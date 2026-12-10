@@ -29,6 +29,7 @@ type job struct {
 	suffix     string
 	onConflict string // rename (default) | skip | overwrite | ask
 	backup     bool
+	dryRun     bool // plan only: the CLI prints what it would do and writes nothing
 }
 
 var (
@@ -252,6 +253,17 @@ func (j *job) validate() string {
 	return ""
 }
 
+// dryRunArgs starts the option list for action, leading with --dry-run
+// when the job is a plan. Like every option it travels before the --
+// separator; the position mirrors the CLI's own examples
+// (egomat convert --dry-run -f webp photo.jpg).
+func (j *job) dryRunArgs(action string) []string {
+	if j.dryRun {
+		return []string{action, "--dry-run"}
+	}
+	return []string{action}
+}
+
 // conflictArgs appends --on-conflict once the policy differs from the
 // CLI's rename default. Like every option it travels before the --
 // separator so leading-dash file names stay positional inputs.
@@ -265,7 +277,7 @@ func (j *job) conflictArgs(args []string) []string {
 func (j *job) args() []string {
 	switch j.action {
 	case "convert":
-		args := []string{"convert", "-f", j.format}
+		args := append(j.dryRunArgs("convert"), "-f", j.format)
 		if j.quality > 0 {
 			args = append(args, "-q", itoa(j.quality))
 		}
@@ -279,7 +291,7 @@ func (j *job) args() []string {
 		args = append(args, "--")
 		return append(args, j.files...)
 	case "optimize":
-		args := []string{"optimize"}
+		args := j.dryRunArgs("optimize")
 		if j.level != "" {
 			args = append(args, "-l", j.level)
 		}
@@ -297,7 +309,7 @@ func (j *job) args() []string {
 		return append(args, j.files...)
 	case "resize":
 		// Pass options before "--" so leading-dash file names stay positional inputs.
-		args := []string{"resize", j.geometry}
+		args := append(j.dryRunArgs("resize"), j.geometry)
 		if j.outDir != "" {
 			args = append(args, "-o", j.outDir)
 		}

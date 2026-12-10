@@ -276,6 +276,57 @@ func TestJobArgs(t *testing.T) {
 	}
 }
 
+func TestJobArgsDryRun(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name string
+		job  job
+		want []string
+	}{
+		{
+			name: "convert plan leads with --dry-run before other options",
+			job: job{
+				action: "convert", files: []string{"/tmp/a.png"},
+				format: "webp", quality: 80, dryRun: true,
+			},
+			want: []string{"convert", "--dry-run", "-f", "webp", "-q", "80", "--", "/tmp/a.png"},
+		},
+		{
+			name: "optimize plan with backup and conflict policy",
+			job: job{
+				action: "optimize", files: []string{"/tmp/a.jpg"},
+				level: "light", backup: true, onConflict: "skip", dryRun: true,
+			},
+			want: []string{"optimize", "--dry-run", "-l", "light", "--backup", "--on-conflict", "skip", "--", "/tmp/a.jpg"},
+		},
+		{
+			name: "resize plan keeps geometry and files positional",
+			job: job{
+				action: "resize", files: []string{"/tmp/-dash.png"},
+				geometry: "1920", dryRun: true,
+			},
+			want: []string{"resize", "--dry-run", "1920", "--", "/tmp/-dash.png"},
+		},
+		{
+			name: "no dry-run flag without the toggle",
+			job: job{
+				action: "convert", files: []string{"/tmp/a.png"}, format: "png",
+				dryRun: false,
+			},
+			want: []string{"convert", "-f", "png", "--", "/tmp/a.png"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			got := tt.job.args()
+			if !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("args() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestJobArgsUnknownAction(t *testing.T) {
 	t.Parallel()
 	if got := (&job{action: "nope"}).args(); got != nil {
