@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -18,21 +19,34 @@ import (
 )
 
 type job struct {
-	action   string // convert | optimize | resize
-	files    []string
-	format   string
-	quality  int
-	level    string
-	geometry string
-	outDir   string
-	suffix   string
-	backup   bool
+	action     string // convert | optimize | resize
+	files      []string
+	format     string
+	quality    int
+	level      string
+	geometry   string
+	outDir     string
+	suffix     string
+	onConflict string // rename (default) | skip | overwrite | ask
+	backup     bool
 }
 
 var (
 	geometryRe   = regexp.MustCompile(`^([0-9]+%?([xX]([0-9]+%?)?)?|[xX][0-9]+%?)[!<>^]*$`)
 	nonzeroDigit = regexp.MustCompile(`[1-9]`)
 )
+
+// validConflicts mirrors the CLI's --on-conflict choices exactly; the
+// window never offers a policy the CLI would refuse.
+var validConflicts = map[string]bool{
+	"rename": true, "skip": true, "overwrite": true, "ask": true,
+}
+
+// conflictAnswers are the decisions egomat's conflict prompt accepts on
+// stdin; ask is a policy, never an answer.
+var conflictAnswers = map[string]bool{
+	"rename": true, "skip": true, "overwrite": true,
+}
 
 // validSuffix mirrors the CLI's suffix_is_safe: a suffix becomes part of
 // the output file name, so it must not carry a path separator or any control
@@ -232,7 +246,20 @@ func (j *job) validate() string {
 	if !validSuffix(j.suffix) {
 		return "the suffix must not contain '/' or control characters"
 	}
+	if j.onConflict != "" && !validConflicts[j.onConflict] {
+		return "conflict policy must be one of: rename, skip, overwrite, ask"
+	}
 	return ""
+}
+
+// conflictArgs appends --on-conflict once the policy differs from the
+// CLI's rename default. Like every option it travels before the --
+// separator so leading-dash file names stay positional inputs.
+func (j *job) conflictArgs(args []string) []string {
+	if j.onConflict != "" && j.onConflict != "rename" {
+		return append(args, "--on-conflict", j.onConflict)
+	}
+	return args
 }
 
 func (j *job) args() []string {
@@ -248,6 +275,7 @@ func (j *job) args() []string {
 		if j.suffix != "" {
 			args = append(args, "-s", j.suffix)
 		}
+		args = j.conflictArgs(args)
 		args = append(args, "--")
 		return append(args, j.files...)
 	case "optimize":
@@ -264,6 +292,7 @@ func (j *job) args() []string {
 		if j.suffix != "" {
 			args = append(args, "-s", j.suffix)
 		}
+		args = j.conflictArgs(args)
 		args = append(args, "--")
 		return append(args, j.files...)
 	case "resize":
@@ -275,6 +304,7 @@ func (j *job) args() []string {
 		if j.suffix != "" {
 			args = append(args, "-s", j.suffix)
 		}
+		args = j.conflictArgs(args)
 		args = append(args, "--")
 		return append(args, j.files...)
 	default:
@@ -285,9 +315,10 @@ func (j *job) args() []string {
 const maxOutputLine = 1024 * 1024
 
 type lineWriter struct {
-	emit     func(string)
-	line     []byte
-	dropping bool
+	emit      func(string)
+	onPending func(string) // called with the current partial line, if any
+	line      []byte
+	dropping  bool
 }
 
 func (w *lineWriter) Write(p []byte) (int, error) {
@@ -301,6 +332,12 @@ func (w *lineWriter) Write(p []byte) (int, error) {
 		w.append(p[:end])
 		w.flushLine()
 		p = p[end+1:]
+	}
+	// A prompt is a partial line by design (no trailing newline); surface
+	// it as it grows so a caller can act while the child is still waiting
+	// for its answer.
+	if w.onPending != nil && len(w.line) > 0 {
+		w.onPending(string(w.line))
 	}
 	return written, nil
 }
@@ -333,7 +370,46 @@ func (w *lineWriter) flush() {
 	}
 }
 
-func runJob(ctx context.Context, bin string, j *job, emit func(string)) error {
+// egomat's conflict prompt (--on-conflict ask) is one partial stderr line:
+// "egomat: NAME exists. [r]ename (default), [o]verwrite, [s]kip: " with the
+// answer read from stdin. The window detects it while it is pending and
+// answers it through its own dialog, so the child never opens a UI of its
+// own. The prompt carries no trailing newline, so it can only be seen as
+// the writer's pending partial line.
+const (
+	conflictPromptPrefix = "egomat: "
+	conflictPromptTail   = " exists. [r]ename (default), [o]verwrite, [s]kip: "
+)
+
+// conflictPromptName reports the conflicting output file name shown in
+// egomat's interactive conflict prompt, or "" when the pending line is
+// not that prompt.
+func conflictPromptName(pending string) string {
+	rest, ok := strings.CutPrefix(pending, conflictPromptPrefix)
+	if !ok {
+		return ""
+	}
+	name, ok := strings.CutSuffix(rest, conflictPromptTail)
+	if !ok || name == "" {
+		return ""
+	}
+	return name
+}
+
+// writeConflictAnswer feeds the window's decision to egomat's conflict
+// prompt on the pty stdin. A missing or unexpected answer writes skip,
+// matching the CLI's own behaviour when the prompt reads EOF.
+func writeConflictAnswer(master *os.File, askConflict func(string) string, name string) {
+	answer := "skip"
+	if askConflict != nil {
+		if a := askConflict(name); conflictAnswers[a] {
+			answer = a
+		}
+	}
+	_, _ = io.WriteString(master, answer+"\n")
+}
+
+func runJob(ctx context.Context, bin string, j *job, emit func(string), askConflict func(string) string) error {
 	if j == nil {
 		return errors.New("missing job")
 	}
@@ -396,6 +472,62 @@ func runJob(ctx context.Context, bin string, j *job, emit func(string)) error {
 	}
 	stdout := &lineWriter{emit: safeEmit}
 	stderr := &lineWriter{emit: safeEmit}
+
+	// Conflict policy ask: give the child a pty on stdin so egomat's own
+	// -t 0 check passes and its conflict prompt appears on stderr, which
+	// stays a pipe and keeps feeding the log. The prompt is answered
+	// asynchronously so a user thinking in the dialog never blocks the
+	// stderr reader, keeping cancellation immediate.
+	if j.onConflict == "ask" {
+		master, slave, err := openPTY()
+		if err != nil {
+			return fmt.Errorf("conflict policy ask needs a terminal-like stdin: %w", err)
+		}
+		defer master.Close()
+		defer slave.Close()
+		cmd.Stdin = slave
+		// The pty echoes every answer back to the master; drain and
+		// discard it so the kernel buffer cannot fill during long batches.
+		go func() { _, _ = io.Copy(io.Discard, master) }()
+
+		prompts := make(chan string, 1)
+		promptDone := make(chan struct{})
+		defer close(promptDone)
+		var conflictMu sync.Mutex
+		conflictBusy := false
+		stderr.onPending = func(pending string) {
+			name := conflictPromptName(pending)
+			if name == "" {
+				return
+			}
+			conflictMu.Lock()
+			defer conflictMu.Unlock()
+			if conflictBusy {
+				return
+			}
+			select {
+			case prompts <- name:
+				conflictBusy = true
+			default:
+			}
+		}
+		go func() {
+			for {
+				select {
+				case name := <-prompts:
+					// Clear busy before answering so a prompt the child
+					// raises right after this answer is not dropped.
+					conflictMu.Lock()
+					conflictBusy = false
+					conflictMu.Unlock()
+					writeConflictAnswer(master, askConflict, name)
+				case <-promptDone:
+					return
+				}
+			}
+		}()
+	}
+
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
 

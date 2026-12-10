@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -289,7 +290,7 @@ func TestRunJobReportsMissingBinary(t *testing.T) {
 
 	j := &job{action: "convert", files: []string{"/tmp/a.png"}, format: "webp"}
 	var lines []string
-	err := runJob(ctx, "/nonexistent/egomat", j, func(s string) { lines = append(lines, s) })
+	err := runJob(ctx, "/nonexistent/egomat", j, func(s string) { lines = append(lines, s) }, nil)
 	if err == nil {
 		t.Fatal("runJob() error = nil, want failure for missing binary")
 	}
@@ -323,7 +324,7 @@ func TestRunJobCancelTerminatesProcessGroup(t *testing.T) {
 			if s == "started" {
 				close(started)
 			}
-		})
+		}, nil)
 	}()
 
 	select {
@@ -373,7 +374,7 @@ func TestRunJobCancelEscalatesForDescendantHoldingOutput(t *testing.T) {
 			if s == "started" {
 				close(started)
 			}
-		})
+		}, nil)
 	}()
 
 	select {
@@ -444,7 +445,7 @@ func TestRunJobSerializesEmitAndDisablesProgress(t *testing.T) {
 	j := &job{action: "convert", files: []string{"/tmp/a.png"}, format: "webp"}
 	if err := runJob(context.Background(), script, j, func(line string) {
 		got = append(got, line)
-	}); err != nil {
+	}, nil); err != nil {
 		t.Fatalf("runJob() error = %v", err)
 	}
 	if !slices.Contains(got, "progress=off") {
@@ -455,5 +456,286 @@ func TestRunJobSerializesEmitAndDisablesProgress(t *testing.T) {
 	}
 	if len(got) != 102 {
 		t.Errorf("got %d lines, want 102", len(got))
+	}
+}
+
+func TestJobValidateConflictPolicy(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name        string
+		onConflict  string
+		wantProblem string
+	}{
+		{name: "empty keeps the CLI default", onConflict: "", wantProblem: ""},
+		{name: "rename accepted", onConflict: "rename", wantProblem: ""},
+		{name: "skip accepted", onConflict: "skip", wantProblem: ""},
+		{name: "overwrite accepted", onConflict: "overwrite", wantProblem: ""},
+		{name: "ask accepted", onConflict: "ask", wantProblem: ""},
+		{name: "unknown policy refused", onConflict: "delete", wantProblem: "conflict policy must be one of: rename, skip, overwrite, ask"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			j := &job{action: "convert", files: []string{"/tmp/a.png"}, format: "webp", onConflict: tt.onConflict}
+			if got := j.validate(); got != tt.wantProblem {
+				t.Errorf("validate() = %q, want %q", got, tt.wantProblem)
+			}
+		})
+	}
+}
+
+func TestJobConflictArgs(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name string
+		job  job
+		want []string
+	}{
+		{
+			name: "rename default omits the flag",
+			job:  job{action: "convert", files: []string{"/tmp/a.png"}, format: "webp", onConflict: "rename"},
+			want: []string{"convert", "-f", "webp", "--", "/tmp/a.png"},
+		},
+		{
+			name: "skip passed before --",
+			job:  job{action: "convert", files: []string{"/tmp/a.png"}, format: "webp", onConflict: "skip"},
+			want: []string{"convert", "-f", "webp", "--on-conflict", "skip", "--", "/tmp/a.png"},
+		},
+		{
+			name: "optimize overwrite before files",
+			job:  job{action: "optimize", files: []string{"/tmp/a.jpg"}, onConflict: "overwrite"},
+			want: []string{"optimize", "--on-conflict", "overwrite", "--", "/tmp/a.jpg"},
+		},
+		{
+			name: "resize ask before leading-dash file names",
+			job:  job{action: "resize", files: []string{"/tmp/-dash.png"}, geometry: "1920", onConflict: "ask"},
+			want: []string{"resize", "1920", "--on-conflict", "ask", "--", "/tmp/-dash.png"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			if got := tt.job.args(); !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("args() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestConflictPromptName(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{name: "plain prompt", in: "egomat: photo.webp exists. [r]ename (default), [o]verwrite, [s]kip: ", want: "photo.webp"},
+		{name: "name with spaces", in: "egomat: my photo-1.webp exists. [r]ename (default), [o]verwrite, [s]kip: ", want: "my photo-1.webp"},
+		{name: "name containing the word exists", in: "egomat: exists.webp exists. [r]ename (default), [o]verwrite, [s]kip: ", want: "exists.webp"},
+		{name: "partial prompt is not yet a prompt", in: "egomat: photo.webp exists. [r]ename (d", want: ""},
+		{name: "log line without the prompt tail", in: "egomat: converted photo.webp", want: ""},
+		{name: "no egomat prefix", in: "other: a.webp exists. [r]ename (default), [o]verwrite, [s]kip: ", want: ""},
+		{name: "empty name", in: "egomat:  exists. [r]ename (default), [o]verwrite, [s]kip: ", want: ""},
+		{name: "empty pending", in: "", want: ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			if got := conflictPromptName(tt.in); got != tt.want {
+				t.Errorf("conflictPromptName(%q) = %q, want %q", tt.in, got, tt.want)
+			}
+		})
+	}
+}
+
+// conflictAskScript fakes egomat's interactive conflict prompt: it needs a
+// terminal on stdin exactly like the real conflict_ask does, prints the
+// prompt on stderr, and echoes the decision it received.
+func conflictAskScript(dir string, asks []string) (string, error) {
+	script := filepath.Join(dir, "fake-egomat")
+	var b strings.Builder
+	b.WriteString("#!/usr/bin/env bash\n")
+	b.WriteString("if [ ! -t 0 ]; then echo 'stdin is not a terminal' >&2; exit 3; fi\n")
+	b.WriteString("ask() {\n")
+	b.WriteString("  printf 'egomat: %s exists. [r]ename (default), [o]verwrite, [s]kip: ' \"$1\" >&2\n")
+	b.WriteString("  IFS= read -r ans || ans=skip\n")
+	b.WriteString("  case $ans in o*) ans=overwrite;; s*) ans=skip;; *) ans=rename;; esac\n")
+	b.WriteString("  echo \"decided $1: $ans\" >&2\n")
+	b.WriteString("}\n")
+	for _, name := range asks {
+		b.WriteString("ask " + "'" + strings.ReplaceAll(name, "'", "'\\''") + "'\n")
+	}
+	b.WriteString("echo done\n")
+	if err := os.WriteFile(script, []byte(b.String()), 0o755); err != nil {
+		return "", err
+	}
+	return script, nil
+}
+
+func TestRunJobConflictAskAnswersThroughPTY(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	script, err := conflictAskScript(dir, []string{"out-a.webp", "out-b.webp"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	answers := make(chan string, 2)
+	answers <- "overwrite"
+	answers <- "skip"
+
+	var mu sync.Mutex
+	var lines []string
+	j := &job{action: "convert", files: []string{"/tmp/a.png"}, format: "webp", onConflict: "ask"}
+	done := make(chan error, 1)
+	go func() {
+		done <- runJob(context.Background(), script, j, func(line string) {
+			mu.Lock()
+			lines = append(lines, line)
+			mu.Unlock()
+		}, func(string) string { return <-answers })
+	}()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("runJob() error = %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("runJob() hung waiting for conflict answers")
+	}
+	joined := strings.Join(lines, "\n")
+	if !strings.Contains(joined, "decided out-a.webp: overwrite") {
+		t.Errorf("expected the first conflict answered overwrite, got: %v", lines)
+	}
+	if !strings.Contains(joined, "decided out-b.webp: skip") {
+		t.Errorf("expected the second conflict answered skip, got: %v", lines)
+	}
+}
+
+func TestRunJobConflictAskWithoutAskerSkips(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	script, err := conflictAskScript(dir, []string{"out.webp"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var lines []string
+	j := &job{action: "convert", files: []string{"/tmp/a.png"}, format: "webp", onConflict: "ask"}
+	done := make(chan error, 1)
+	go func() {
+		done <- runJob(context.Background(), script, j, func(line string) { lines = append(lines, line) }, nil)
+	}()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("runJob() error = %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("runJob() hung without an asker; want an automatic skip like the CLI's EOF behaviour")
+	}
+	if !strings.Contains(strings.Join(lines, "\n"), "decided out.webp: skip") {
+		t.Errorf("expected the conflict answered skip without an asker, got: %v", lines)
+	}
+}
+
+func TestRunJobConflictAskUnexpectedAnswerSkips(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	script, err := conflictAskScript(dir, []string{"out.webp"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var lines []string
+	j := &job{action: "convert", files: []string{"/tmp/a.png"}, format: "webp", onConflict: "ask"}
+	done := make(chan error, 1)
+	go func() {
+		done <- runJob(context.Background(), script, j, func(line string) { lines = append(lines, line) },
+			func(string) string { return "delete everything" })
+	}()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("runJob() error = %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("runJob() hung on an unexpected conflict answer")
+	}
+	if !strings.Contains(strings.Join(lines, "\n"), "decided out.webp: skip") {
+		t.Errorf("expected an unexpected answer to fall back to skip, got: %v", lines)
+	}
+}
+
+func TestRunJobConflictAskIsCancellable(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	script, err := conflictAskScript(dir, []string{"out.webp"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	prompted := make(chan struct{})
+	release := make(chan struct{})
+	j := &job{action: "convert", files: []string{"/tmp/a.png"}, format: "webp", onConflict: "ask"}
+	done := make(chan error, 1)
+	go func() {
+		done <- runJob(ctx, script, j, nil, func(string) string {
+			select {
+			case prompted <- struct{}{}:
+			default:
+			}
+			<-release
+			return "skip"
+		})
+	}()
+
+	select {
+	case <-prompted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("conflict prompt was never detected")
+	}
+	start := time.Now()
+	cancel()
+	close(release)
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("runJob() error = %v, want context.Canceled", err)
+		}
+		if elapsed := time.Since(start); elapsed > 5*time.Second {
+			t.Errorf("runJob() took %v to cancel during a pending conflict prompt", elapsed)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("runJob() hung after cancellation during a pending conflict prompt")
+	}
+}
+
+func TestRunJobNeverGivesATTYWithoutConflictAsk(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	script := filepath.Join(dir, "fake-egomat")
+	content := "#!/usr/bin/env bash\n" +
+		"if [ -t 0 ]; then echo tty >&2; else echo notty >&2; fi\n"
+	if err := os.WriteFile(script, []byte(content), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, policy := range []string{"", "rename", "skip", "overwrite"} {
+		j := &job{action: "convert", files: []string{"/tmp/a.png"}, format: "webp", onConflict: policy}
+		var lines []string
+		if err := runJob(context.Background(), script, j, func(line string) { lines = append(lines, line) }, nil); err != nil {
+			t.Fatalf("runJob() error = %v (policy %q)", err, policy)
+		}
+		if !slices.Contains(lines, "notty") {
+			t.Errorf("policy %q: expected no terminal on the child's stdin, got: %v", policy, lines)
+		}
 	}
 }

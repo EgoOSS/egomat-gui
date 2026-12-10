@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -37,6 +38,18 @@ var imageExts = map[string]bool{
 	".tif": true, ".tiff": true, ".svg": true, ".svgz": true, ".ico": true,
 }
 
+// conflictLabels mirror the CLI's --on-conflict choices; the default is
+// marked on its label and passed as no flag at all.
+var conflictLabels = []string{"rename (default)", "skip", "overwrite", "ask"}
+
+func conflictValue(label string) string {
+	value := strings.TrimSuffix(label, " (default)")
+	if !validConflicts[value] {
+		return "rename"
+	}
+	return value
+}
+
 type gui struct {
 	app fyne.App
 	win fyne.Window
@@ -53,6 +66,14 @@ type gui struct {
 	logLines   []string
 	logBytes   int
 
+	// The window's own dialog for the CLI's conflict prompt (--on-conflict
+	// ask): egomat never opens a UI of its own. Touched only on the main
+	// thread; conflictSkipAll is read from the job goroutine.
+	conflictDialog  *dialog.CustomDialog
+	conflictAnswer  chan string
+	conflictSkipAll bool
+	conflictMu      sync.Mutex
+
 	filesList    *widget.List
 	actionSelect *widget.Select
 	formatSelect *widget.Select
@@ -61,6 +82,7 @@ type gui struct {
 	levelSelect  *widget.Select
 	geometry     *widget.Entry
 	backupCheck  *widget.Check
+	conflictSel  *widget.Select
 	outdir       *widget.Entry
 	suffix       *widget.Entry
 	status       *widget.Label
@@ -175,6 +197,9 @@ func (g *gui) buildWindow() {
 	g.suffix = widget.NewEntry()
 	g.suffix.SetPlaceHolder("none")
 
+	g.conflictSel = widget.NewSelect(conflictLabels, nil)
+	g.conflictSel.Selected = "rename (default)"
+
 	g.convertPanel = container.NewVBox(
 		widget.NewForm(
 			widget.NewFormItem("Format", g.formatSelect),
@@ -206,6 +231,7 @@ func (g *gui) buildWindow() {
 		g.convertPanel,
 		container.NewBorder(nil, nil, nil, browseBtn, g.outdir),
 		container.NewBorder(nil, nil, widget.NewLabel("Suffix:"), nil, g.suffix),
+		container.NewBorder(nil, nil, widget.NewLabel("Conflicts:"), nil, g.conflictSel),
 		container.NewHBox(addBtn, addDirBtn, removeBtn, clearBtn),
 		widget.NewSeparator(),
 	)
@@ -250,6 +276,12 @@ func (g *gui) buildWindow() {
 	g.geometry.SetText(pref.StringWithFallback("geometry", ""))
 	g.outdir.SetText(pref.StringWithFallback("outdir", ""))
 	g.suffix.SetText(pref.StringWithFallback("suffix", ""))
+	savedConflict := pref.StringWithFallback("conflict", "rename (default)")
+	if slices.Contains(conflictLabels, savedConflict) {
+		g.conflictSel.Selected = savedConflict
+	} else {
+		g.conflictSel.Selected = "rename (default)"
+	}
 	g.backupCheck.SetChecked(pref.BoolWithFallback("backup", false))
 	g.qualitySlide.SetValue(defaultQuality(g.formatSelect.Selected))
 	g.syncQualityControl()
@@ -482,14 +514,15 @@ func (g *gui) currentJob() (*job, string) {
 		quality = 0
 	}
 	j := &job{
-		files:    append([]string(nil), g.files...),
-		format:   g.formatSelect.Selected,
-		quality:  quality,
-		level:    g.levelSelect.Selected,
-		geometry: strings.TrimSpace(g.geometry.Text),
-		outDir:   strings.TrimSpace(g.outdir.Text),
-		suffix:   strings.TrimSpace(g.suffix.Text),
-		backup:   g.backupCheck.Checked,
+		files:      append([]string(nil), g.files...),
+		format:     g.formatSelect.Selected,
+		quality:    quality,
+		level:      g.levelSelect.Selected,
+		geometry:   strings.TrimSpace(g.geometry.Text),
+		outDir:     strings.TrimSpace(g.outdir.Text),
+		suffix:     strings.TrimSpace(g.suffix.Text),
+		onConflict: conflictValue(g.conflictSel.Selected),
+		backup:     g.backupCheck.Checked,
 	}
 	switch g.actionSelect.Selected {
 	case "Convert":
@@ -538,6 +571,7 @@ func (g *gui) startJob(j *job) {
 	}
 
 	g.lastJob = j
+	g.resetConflictSkipAll()
 	g.logLines = g.logLines[:0]
 	g.logBytes = 0
 	g.log.SetText("")
@@ -555,7 +589,7 @@ func (g *gui) startJob(j *job) {
 	go func() {
 		err := runJob(ctx, bin, j, func(line string) {
 			fyne.Do(func() { g.appendLog(line) })
-		})
+		}, g.askConflict)
 		close(done)
 		fyne.Do(func() { g.finishJob(j, err) })
 	}()
@@ -584,6 +618,9 @@ func (g *gui) finishJob(j *job, err error) {
 	g.isRunning = false
 	g.cancel = nil
 	g.jobDone = nil
+	// If a conflict dialog is still open, close it and release the prompt
+	// goroutine; the choice no longer matters once the job has ended.
+	g.answerConflict("skip")
 	g.runBtn.Enable()
 	g.cancelBtn.Disable()
 
@@ -602,6 +639,84 @@ func (g *gui) finishJob(j *job, err error) {
 	if !g.isQuitting {
 		g.app.SendNotification(fyne.NewNotification(title, text))
 	}
+}
+
+// ---------------------------------------------------------------------------
+// Conflict policy (the window's half of --on-conflict ask)
+// ---------------------------------------------------------------------------
+
+// askConflict answers egomat's per-file conflict prompt through the
+// window's own dialog, so --on-conflict ask never hands the child a UI.
+// It runs on the job's prompt goroutine and blocks until the user chooses
+// (or the job ends and the dialog is dismissed); cancellation and quit
+// stay responsive in the meantime because this goroutine is not the one
+// reading the child's output.
+func (g *gui) askConflict(name string) string {
+	g.conflictMu.Lock()
+	skipAll := g.conflictSkipAll
+	g.conflictMu.Unlock()
+	if skipAll {
+		return "skip"
+	}
+	answer := make(chan string, 1)
+	ready := make(chan struct{})
+	fyne.Do(func() {
+		defer close(ready)
+		if !g.isRunning {
+			// The job ended before the dialog could open; answer skip so
+			// this prompt goroutine does not linger.
+			answer <- "skip"
+			return
+		}
+		if !g.isVisible {
+			g.showWindow()
+		}
+		prompt := widget.NewLabel(name + " already exists. What should egomat do?")
+		prompt.Wrapping = fyne.TextWrapWord
+		d := dialog.NewCustomWithoutButtons("Output file exists", container.NewVBox(
+			prompt,
+			widget.NewButton("Rename to a unique name", func() { g.answerConflict("rename") }),
+			widget.NewButton("Overwrite the existing file", func() { g.answerConflict("overwrite") }),
+			widget.NewButton("Skip this file", func() { g.answerConflict("skip") }),
+			widget.NewButton("Skip every remaining conflict", func() {
+				g.conflictMu.Lock()
+				g.conflictSkipAll = true
+				g.conflictMu.Unlock()
+				g.answerConflict("skip")
+			}),
+		), g.win)
+		g.conflictDialog = d
+		g.conflictAnswer = answer
+		d.Show()
+	})
+	<-ready
+	return <-answer
+}
+
+// answerConflict records the user's choice from the open dialog. Runs on
+// the main thread; the first choice wins.
+func (g *gui) answerConflict(v string) {
+	if ch := g.conflictAnswer; ch != nil {
+		select {
+		case ch <- v:
+		default:
+		}
+	}
+	g.hideConflictDialog()
+}
+
+func (g *gui) hideConflictDialog() {
+	if g.conflictDialog != nil {
+		g.conflictDialog.Hide()
+		g.conflictDialog = nil
+		g.conflictAnswer = nil
+	}
+}
+
+func (g *gui) resetConflictSkipAll() {
+	g.conflictMu.Lock()
+	g.conflictSkipAll = false
+	g.conflictMu.Unlock()
 }
 
 // maxLogLines keeps the log entry bounded during long jobs: once the
@@ -655,5 +770,6 @@ func (g *gui) savePrefs() {
 	p.SetString("geometry", g.geometry.Text)
 	p.SetString("outdir", g.outdir.Text)
 	p.SetString("suffix", g.suffix.Text)
+	p.SetString("conflict", g.conflictSel.Selected)
 	p.SetBool("backup", g.backupCheck.Checked)
 }

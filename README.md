@@ -24,6 +24,16 @@ Run the application with:
 You can pass image paths at startup. Use `--no-tray` to start without a
 system-tray icon. The GUI remembers its last-used action and options.
 
+### Conflict policy
+
+The **Conflicts** selector maps one-to-one onto the CLI's
+`--on-conflict` option: `rename` (the CLI's default, passed as no flag),
+`skip`, `overwrite`, and `ask`. For `ask`, the window shows its own dialog
+for every conflicting output file — rename to a unique name, overwrite,
+skip this file, or skip every remaining conflict. The CLI never opens a
+UI of its own: the window hands it a terminal-like stdin so its prompt
+appears in the job's stderr, detects it, and answers it from the dialog.
+
 ## Tests
 
 ```sh

@@ -92,3 +92,36 @@ func TestParseCLIArgs(t *testing.T) {
 		})
 	}
 }
+
+func TestConflictValue(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		in, want string
+	}{
+		{"rename (default)", "rename"},
+		{"skip", "skip"},
+		{"overwrite", "overwrite"},
+		{"ask", "ask"},
+		{"bogus falls back to rename", "rename"},
+		{"", "rename"},
+	}
+	for _, tt := range tests {
+		if got := conflictValue(tt.in); got != tt.want {
+			t.Errorf("conflictValue(%q) = %q, want %q", tt.in, got, tt.want)
+		}
+	}
+}
+
+func TestConflictLabelsMatchCLIChoices(t *testing.T) {
+	t.Parallel()
+	want := []string{"rename (default)", "skip", "overwrite", "ask"}
+	if !reflect.DeepEqual(conflictLabels, want) {
+		t.Errorf("conflictLabels = %v, want %v", conflictLabels, want)
+	}
+	for _, label := range conflictLabels {
+		value := conflictValue(label)
+		if !validConflicts[value] {
+			t.Errorf("label %q maps to %q, which the CLI would refuse", label, value)
+		}
+	}
+}
