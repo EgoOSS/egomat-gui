@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -150,23 +151,26 @@ func TestIsExecutableFile(t *testing.T) {
 	}
 }
 
-// A binary every user on the machine may rewrite is not the program the
-// window should delegate to: it is how a second account would replace it.
-func TestIsExecutableFileRefusesWorldWritable(t *testing.T) {
+// A binary other users may rewrite is not the program the window should
+// delegate to: it is how a second account would replace it. Group-writable
+// counts too, since any member of the group can write it.
+func TestIsExecutableFileRefusesOtherWritable(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
-	writable := filepath.Join(dir, "shared")
-	if err := os.WriteFile(writable, []byte("x"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chmod(writable, 0o777); err != nil {
-		t.Skipf("cannot relax the mode: %v", err)
-	}
-	if isExecutableFile(writable) {
-		t.Errorf("isExecutableFile(%q) = true for a world-writable file, want false", writable)
-	}
-	if got := egomatRefusalReason(writable); !strings.Contains(got, "rewrite") {
-		t.Errorf("egomatRefusalReason() = %q, want a reason about rewriting", got)
+	for _, mode := range []os.FileMode{0o777, 0o775, 0o757} {
+		writable := filepath.Join(dir, fmt.Sprintf("shared-%o", mode))
+		if err := os.WriteFile(writable, []byte("x"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(writable, mode); err != nil {
+			t.Skipf("cannot relax the mode: %v", err)
+		}
+		if isExecutableFile(writable) {
+			t.Errorf("isExecutableFile(%q) = true for mode %o, want false", writable, mode)
+		}
+		if got := egomatRefusalReason(writable); !strings.Contains(got, "rewrite") {
+			t.Errorf("egomatRefusalReason(mode %o) = %q, want a reason about rewriting", mode, got)
+		}
 	}
 }
 

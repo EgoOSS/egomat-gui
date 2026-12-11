@@ -156,9 +156,9 @@ func itoa(i int) string { return strconv.Itoa(i) }
 
 // isExecutableFile reports whether path is a regular file the user may run.
 //
-// A file every user on the machine may write to is refused: no real
-// install leaves the helper binary world-writable, and a world-writable
-// copy is how a second account would replace the program this window
+// A file that anyone other than its owner may write to (group or other) is
+// refused: no real install leaves the helper binary writable by others, and
+// such a copy is how a second account would replace the program this window
 // runs. The refusal happens here, before the path is ever executed.
 func isExecutableFile(path string) bool {
 	st, err := os.Stat(path)
@@ -168,7 +168,7 @@ func isExecutableFile(path string) bool {
 	if !st.Mode().IsRegular() || st.Mode()&0o111 == 0 {
 		return false
 	}
-	return st.Mode()&0o002 == 0
+	return st.Mode()&0o022 == 0
 }
 
 // findEgomat locates the CLI the window delegates to: next to the window's
@@ -230,8 +230,8 @@ func egomatRefusalReason(path string) string {
 	if st.Mode()&0o111 == 0 {
 		return "it is not executable"
 	}
-	if st.Mode()&0o002 != 0 {
-		return "every user on the machine may rewrite it; install it with owner-only permissions"
+	if st.Mode()&0o022 != 0 {
+		return "other users may rewrite it; install it with owner-only write permissions"
 	}
 	return "it cannot be run"
 }
